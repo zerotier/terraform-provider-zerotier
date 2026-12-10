@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -64,7 +65,11 @@ func (r *memberResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 	resp.Schema = schema.Schema{
 		Description: "A device's membership of a Central V2 network. The member can be created before the device joins; " +
 			"with `status = \"authorized\"` (the default) the device is allowed on as soon as it joins. " +
-			"Authorized members count toward the organization's device limit.",
+			"Authorized members count toward the organization's device limit. " +
+			"If setting the status fails during create, the member can exist in Central without being in state; " +
+			"the next apply adopts it. " +
+			"Two Terraform runs at the same time against one network can still hit the Central race that loses a status change; " +
+			"the status check after each change reports it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:      true,
@@ -216,6 +221,8 @@ func (r *memberResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	}
 
 	networkID, deviceID := state.NetworkID.ValueString(), state.DeviceID.ValueString()
+	unlock := lockNetwork(networkID)
+	defer unlock()
 	res, err := api.RemoveNetworkMembersWithResponse(ctx, networkID, []centralv2.DeleteMembersRequest{
 		{DeviceId: deviceID},
 	})
@@ -249,7 +256,8 @@ func (r *memberResource) ImportState(ctx context.Context, req resource.ImportSta
 }
 
 // apply writes the member's settings (the update endpoint also creates it),
-// then moves it to the planned status, which has its own endpoints.
+// then moves it to the planned status, which has its own endpoints. It holds
+// the lock of the network for all of these calls.
 func (r *memberResource) apply(ctx context.Context, api *centralv2.ClientWithResponses, plan memberModel, diags *diag.Diagnostics) *centralv2.NetworkMember {
 	networkID, deviceID := plan.NetworkID.ValueString(), plan.DeviceID.ValueString()
 
@@ -269,6 +277,8 @@ func (r *memberResource) apply(ctx context.Context, api *centralv2.ClientWithRes
 		return nil
 	}
 
+	unlock := lockNetwork(networkID)
+	defer unlock()
 	res, err := api.UpdateNetworkMemberWithResponse(ctx, networkID, deviceID, body)
 	member, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 	if err != nil {
@@ -290,19 +300,62 @@ func (r *memberResource) apply(ctx context.Context, api *centralv2.ClientWithRes
 	return member
 }
 
+// statusAttempts is the maximum number of status calls for one change.
+const statusAttempts = 3
+
+// statusBackoff is the wait before each repeat of a status call.
+var statusBackoff = [statusAttempts - 1]time.Duration{250 * time.Millisecond, 500 * time.Millisecond}
+
+// setMemberStatus calls the status endpoint, then GETs the member to check
+// the result. Central can answer 200 and keep the old status (F8), so it
+// repeats the call up to statusAttempts times while the GET shows another
+// status. A status call or a GET that fails stops it at once.
 func setMemberStatus(ctx context.Context, api *centralv2.ClientWithResponses, networkID, deviceID string, want centralv2.NetworkMemberStatus) (*centralv2.NetworkMember, error) {
+	var got centralv2.NetworkMemberStatus
+	for attempt := range statusAttempts {
+		if attempt > 0 {
+			timer := time.NewTimer(statusBackoff[attempt-1])
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
+		}
+		if err := callMemberStatus(ctx, api, networkID, deviceID, want); err != nil {
+			return nil, err
+		}
+		res, err := api.GetNetworkMemberWithResponse(ctx, networkID, deviceID)
+		member, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		if err != nil {
+			return nil, err
+		}
+		if member.Status == want {
+			return member, nil
+		}
+		got = member.Status
+	}
+	return nil, fmt.Errorf("Central V2 accepted the request but the member status is still %q, not %q. "+
+		"This is a known Central race with parallel member changes. Run terraform apply again.", got, want)
+}
+
+// callMemberStatus calls the endpoint that moves a member to status want.
+func callMemberStatus(ctx context.Context, api *centralv2.ClientWithResponses, networkID, deviceID string, want centralv2.NetworkMemberStatus) error {
 	switch want {
 	case centralv2.Authorized:
 		res, err := api.AuthorizeNetworkMemberWithResponse(ctx, networkID, deviceID)
-		return check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		return err
 	case centralv2.NotAuthorized:
 		res, err := api.DeauthorizeNetworkMemberWithResponse(ctx, networkID, deviceID)
-		return check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		return err
 	case centralv2.Rejected:
 		res, err := api.RejectNetworkMemberWithResponse(ctx, networkID, deviceID)
-		return check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		return err
 	}
-	return nil, fmt.Errorf("unknown member status %q", want)
+	return fmt.Errorf("unknown member status %q", want)
 }
 
 func memberToModel(m *centralv2.NetworkMember) memberModel {

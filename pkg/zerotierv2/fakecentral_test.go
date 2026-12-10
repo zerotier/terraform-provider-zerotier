@@ -51,12 +51,19 @@ type fakeCentral struct {
 	// ago returns 500, if a GET read the object before the delete.
 	errorWindow time.Duration
 	// statusRace: a status call that overlaps with another member write on
-	// the same network returns 200 with the old status.
+	// the same network returns 200 with the old status (F8). It is on by
+	// default, because production behaves like this.
 	statusRace bool
+	// holdWrite, if set, runs in place of the 5 ms pause of a member write
+	// when statusRace is on. A test uses it to hold a write open.
+	holdWrite func()
 	// stuckStatus: every status call returns 200 with the old status.
 	stuckStatus bool
 	// failStatus: if set, every status call returns this HTTP status.
 	failStatus int
+	// failUpserts: the next N member upserts return 400 with a Central
+	// error body and change nothing.
+	failUpserts int
 	// failCreates: the next N non-idempotent creates store the object and
 	// then return 500.
 	failCreates int
@@ -191,6 +198,7 @@ func newFakeCentral(t *testing.T) *fakeCentral {
 
 		publicNetworks: true,
 		errorWindow:    150 * time.Millisecond,
+		statusRace:     true,
 
 		roles:    map[string]fakeRole{testAPIKey: roleAdmin},
 		deleted:  map[string]time.Time{},
@@ -388,6 +396,10 @@ func (f *fakeCentral) failCreate(w http.ResponseWriter) bool {
 // memberWrite marks a member write on a network. When statusRace is on, it
 // releases the lock for a short time so other writes can overlap. It says
 // whether another write on the same network overlapped this one.
+//
+// The result marks only the earlier of two overlapping writes for sure: a
+// write that starts while this one is open always marks this one. The later
+// write is marked only if the earlier one is still open when it ends.
 func (f *fakeCentral) memberWrite(netID string) bool {
 	if !f.statusRace {
 		return false
@@ -395,8 +407,13 @@ func (f *fakeCentral) memberWrite(netID string) bool {
 	f.writeSeq[netID]++
 	seq := f.writeSeq[netID]
 	f.inflight[netID]++
+	hold := f.holdWrite
 	f.mu.Unlock()
-	time.Sleep(5 * time.Millisecond)
+	if hold != nil {
+		hold()
+	} else {
+		time.Sleep(5 * time.Millisecond)
+	}
 	f.mu.Lock()
 	f.inflight[netID]--
 	return f.writeSeq[netID] != seq || f.inflight[netID] > 0
@@ -651,6 +668,11 @@ func (f *fakeCentral) getMember(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeCentral) upsertMember(w http.ResponseWriter, r *http.Request) {
 	f.memberWrite(r.PathValue("id"))
+	if f.failUpserts > 0 {
+		f.failUpserts--
+		badRequest(w, "fake: member upsert failed")
+		return
+	}
 	n, m, ok := f.member(w, r)
 	if !ok {
 		return

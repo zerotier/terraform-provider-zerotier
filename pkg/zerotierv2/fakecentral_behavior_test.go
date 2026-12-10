@@ -12,29 +12,39 @@ import (
 )
 
 // call sends one request to the fake with a bearer key. It returns the
-// status and the body.
+// status and the body. Call it only from the test goroutine: it uses
+// t.Fatal. Other goroutines use send.
 func (f *fakeCentral) call(t *testing.T, key, method, path string, body any) (int, string) {
 	t.Helper()
+	status, out, err := f.send(key, method, path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status, out
+}
+
+// send is call without a *testing.T. It returns an error instead.
+func (f *fakeCentral) send(key, method, path string, body any) (int, string, error) {
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			t.Fatal(err)
+			return 0, "", err
 		}
 		rdr = strings.NewReader(string(b))
 	}
 	req, err := http.NewRequest(method, f.srv.URL+path, rdr)
 	if err != nil {
-		t.Fatal(err)
+		return 0, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, strings.TrimSpace(string(out))
+	return resp.StatusCode, strings.TrimSpace(string(out)), nil
 }
 
 // mustCreate makes an object as the admin and returns its ID.
@@ -198,48 +208,75 @@ func TestFakeErrorWindow(t *testing.T) {
 	expectStatus(t, "GET after window", status, 403)
 }
 
+// The test holds one status call open with holdWrite while a second member
+// write runs, so the overlap does not depend on timing.
 func TestFakeStatusRace(t *testing.T) {
 	f := newFakeCentral(t)
-	f.statusRace = true
 	g := f.mustCreate(t, "/api/v2/org/"+testOrgID+"/network-group", map[string]string{"name": "g"})
 	n := f.mustCreate(t, "/api/v2/network-group/"+g+"/network", map[string]string{"name": "n"})
-
-	run := func(i int) {
-		dev := fmt.Sprintf("%010x", i+1)
-		f.call(t, testAPIKey, "POST", "/api/v2/network/"+n+"/member/"+dev, map[string]string{"name": dev})
-		f.call(t, testAPIKey, "POST", "/api/v2/network/"+n+"/member/"+dev+"/authorize", nil)
+	member := func(i int) string { return fmt.Sprintf("/api/v2/network/%s/member/%010x", n, i) }
+	statusOf := func(i int) string {
+		var s string
+		f.lock(func() { s = f.members[n][fmt.Sprintf("%010x", i)].Status })
+		return s
 	}
-	notAuthorized := func() int {
-		count := 0
-		f.lock(func() {
-			for _, m := range f.members[n] {
-				if m.Status != "authorized" {
-					count++
-				}
+	f.call(t, testAPIKey, "POST", member(1), map[string]string{"name": "one"})
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.lock(func() {
+		f.holdWrite = func() {
+			held := false
+			once.Do(func() { held = true })
+			if held {
+				close(entered)
+				<-release
 			}
-		})
-		return count
+		}
+	})
+	type result struct {
+		status int
+		body   string
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		status, body, err := f.send(testAPIKey, "POST", member(1)+"/authorize", nil)
+		done <- result{status, body, err}
+	}()
+	select {
+	case <-entered:
+	case res := <-done:
+		t.Fatalf("the status call ended before the fake held it: %+v", res)
+	}
+	// Use send, not call: the held request must be released before the
+	// test can stop, or the server cannot close.
+	status2, body2, err2 := f.send(testAPIKey, "POST", member(2), map[string]string{"name": "two"})
+	close(release)
+	res := <-done
+	if err2 != nil || status2 != 200 {
+		t.Errorf("second write: %d %s %v", status2, body2, err2)
+	}
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	expectStatus(t, "overlapped status call", res.status, 200)
+	if !strings.Contains(res.body, `"status":"not_authorized"`) {
+		t.Errorf("overlapped status call changed the status: %s", res.body)
+	}
+	if got := statusOf(1); got != "not_authorized" {
+		t.Errorf("status after the overlapped call = %q, want not_authorized", got)
 	}
 
-	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			run(i)
-		}()
+	f.lock(func() { f.holdWrite = nil })
+	for i := 1; i <= 16; i++ {
+		f.call(t, testAPIKey, "POST", member(i), map[string]string{"name": "m"})
+		f.call(t, testAPIKey, "POST", member(i)+"/authorize", nil)
 	}
-	wg.Wait()
-	if got := notAuthorized(); got < 1 {
-		t.Errorf("parallel writes lost no status change, want at least 1")
-	}
-
-	f.lock(func() { f.members[n] = map[string]*fakeMember{} })
-	for i := 0; i < 16; i++ {
-		run(i)
-	}
-	if got := notAuthorized(); got != 0 {
-		t.Errorf("serial writes lost %d status changes, want 0", got)
+	for i := 1; i <= 16; i++ {
+		if got := statusOf(i); got != "authorized" {
+			t.Errorf("serial writes: member %d is %q, want authorized", i, got)
+		}
 	}
 }
 
