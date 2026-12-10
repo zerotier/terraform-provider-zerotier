@@ -356,6 +356,11 @@ Included here is a description of the Make tasks and environment variables you n
 
 GitHub Actions (`.github/workflows/ci.yaml`) runs `go build ./...`, `go vet ./...` and `go test -race ./pkg/...`. The acceptance tests in the repo root need `ZEROTIER_CENTRAL_TOKEN` and Docker, and do not run in CI. The Central V2 acceptance tests (`pkg/zerotierv2/acc_test.go`) run with `TF_ACC=1` and `ZEROTIER_CENTRAL_V2_URL`, `ZEROTIER_CENTRAL_V2_API_KEY` (a service account key with org Admin) and `ZEROTIER_CENTRAL_V2_ORG_ID`; they don't run in CI either, though CI runs them against an in-memory fake.
 
+`pkg/zerotierv2/acc_iam_test.go` tests keys with a scoped role and keys with a read-only role.
+This test changes IAM roles. Run it only against a non-production Central.
+Set `TF_ACC=1` and `ZEROTIER_CENTRAL_V2_IAM_TESTS=1`.
+Also set `ZEROTIER_CENTRAL_V2_URL`, `ZEROTIER_CENTRAL_V2_API_KEY` and `ZEROTIER_CENTRAL_V2_ORG_ID`. The key needs the org Admin role.
+
 ## Cleanup commands you may find useful
 Sometimes tests fail and resources get left behind
 
