@@ -20,6 +20,8 @@ var (
 	_ resource.ResourceWithImportState = &networkGroupResource{}
 )
 
+var _ resource.ResourceWithModifyPlan = &networkGroupResource{}
+
 type networkGroupResource struct {
 	baseResource
 }
@@ -99,6 +101,9 @@ func (r *networkGroupResource) create(ctx context.Context, api *centralv2.Client
 }
 
 func (r *networkGroupResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if r.skipRefresh(resp) {
+		return
+	}
 	var state networkGroupModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	api := r.api(&resp.Diagnostics)

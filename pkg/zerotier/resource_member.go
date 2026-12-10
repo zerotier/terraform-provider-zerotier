@@ -14,6 +14,7 @@ func resourceMember() *schema.Resource {
 	return &schema.Resource{
 		Description:   "Manage ZeroTier members and join them to networks",
 		CreateContext: resourceMemberCreate,
+		CustomizeDiff: requireV1Token,
 		ReadContext:   resourceMemberRead,
 		UpdateContext: resourceMemberUpdate,
 		DeleteContext: resourceMemberDelete,

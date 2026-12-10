@@ -21,6 +21,8 @@ var (
 	_ resource.ResourceWithImportState = &serviceAccountResource{}
 )
 
+var _ resource.ResourceWithModifyPlan = &serviceAccountResource{}
+
 type serviceAccountResource struct {
 	baseResource
 }
@@ -116,6 +118,9 @@ func (r *serviceAccountResource) create(ctx context.Context, api *centralv2.Clie
 }
 
 func (r *serviceAccountResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if r.skipRefresh(resp) {
+		return
+	}
 	var state serviceAccountModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	api := r.api(&resp.Diagnostics)

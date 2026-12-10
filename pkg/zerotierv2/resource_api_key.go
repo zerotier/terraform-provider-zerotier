@@ -23,6 +23,8 @@ var (
 	_ resource.ResourceWithImportState = &apiKeyResource{}
 )
 
+var _ resource.ResourceWithModifyPlan = &apiKeyResource{}
+
 type apiKeyResource struct {
 	baseResource
 }
@@ -134,6 +136,9 @@ func (r *apiKeyResource) create(ctx context.Context, api *centralv2.ClientWithRe
 }
 
 func (r *apiKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if r.skipRefresh(resp) {
+		return
+	}
 	var state apiKeyModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	api := r.api(&resp.Diagnostics)

@@ -49,6 +49,8 @@ var (
 	routeType   = types.ObjectType{AttrTypes: map[string]attr.Type{"target": types.StringType, "via": types.StringType}}
 )
 
+var _ resource.ResourceWithModifyPlan = &networkResource{}
+
 type networkResource struct {
 	baseResource
 }
@@ -302,6 +304,9 @@ func (r *networkResource) create(ctx context.Context, api *centralv2.ClientWithR
 }
 
 func (r *networkResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if r.skipRefresh(resp) {
+		return
+	}
 	var state networkModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	api := r.api(&resp.Diagnostics)

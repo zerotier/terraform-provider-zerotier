@@ -12,6 +12,7 @@ func resourceNetwork() *schema.Resource {
 	return &schema.Resource{
 		Description:   "Network provider for ZeroTier, allows you to create ZeroTier networks.",
 		CreateContext: resourceNetworkCreate,
+		CustomizeDiff: requireV1Token,
 		ReadContext:   resourceNetworkRead,
 		UpdateContext: resourceNetworkUpdate,
 		DeleteContext: resourceNetworkDelete,

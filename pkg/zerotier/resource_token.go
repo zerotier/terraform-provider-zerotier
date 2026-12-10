@@ -10,6 +10,7 @@ import (
 func resourceToken() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceTokenCreate,
+		CustomizeDiff: requireV1Token,
 		ReadContext:   resourceTokenRead,
 		DeleteContext: resourceTokenDelete,
 		Description:   "Generate API tokens for Central.",

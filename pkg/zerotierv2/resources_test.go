@@ -386,6 +386,7 @@ resource "zerotier_network" "n" {
   name = "v1"
 }
 `,
+				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`zerotier_central_token must be specified`),
 			},
 		},
@@ -398,6 +399,7 @@ func TestV2ResourceWithoutAPIKey(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV5ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{{
+			PlanOnly: true,
 			Config: `
 provider "zerotier" {}
 

@@ -32,6 +32,8 @@ var (
 	deviceIDPattern  = regexp.MustCompile(`^[0-9a-f]{10}$`)
 )
 
+var _ resource.ResourceWithModifyPlan = &memberResource{}
+
 type memberResource struct {
 	baseResource
 }
@@ -173,6 +175,9 @@ func (r *memberResource) Create(ctx context.Context, req resource.CreateRequest,
 }
 
 func (r *memberResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if r.skipRefresh(resp) {
+		return
+	}
 	var state memberModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	api := r.api(&resp.Diagnostics)
