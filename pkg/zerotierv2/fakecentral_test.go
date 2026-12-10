@@ -62,6 +62,9 @@ type fakeCentral struct {
 	failCreates int
 	// permCheckFail: check-permissions returns 500.
 	permCheckFail bool
+	// forbidKeyRead: GET api-key/{id} returns 403 for every key. The
+	// service account still lists its keys.
+	forbidKeyRead bool
 
 	// Records for tests. Read them inside f.lock.
 	requests     []string // "METHOD path" for each request
@@ -788,7 +791,25 @@ func (f *fakeCentral) getAccount(w http.ResponseWriter, r *http.Request) {
 		f.missing(w, r.PathValue("id"))
 		return
 	}
-	writeJSON(w, http.StatusOK, a)
+	writeJSON(w, http.StatusOK, f.withKeys(a))
+}
+
+// withKeys returns a copy of the account that lists its API keys, as
+// Central does in GET service-account/{id}. The list does not show secrets.
+func (f *fakeCentral) withKeys(a *fakeAccount) *fakeAccount {
+	out := *a
+	out.APIKeys = []any{}
+	ids := make([]string, 0, len(f.keys))
+	for id, k := range f.keys {
+		if k.ServiceAccountID == a.ID {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		out.APIKeys = append(out.APIKeys, f.keys[id])
+	}
+	return &out
 }
 
 func (f *fakeCentral) updateAccount(w http.ResponseWriter, r *http.Request) {
@@ -860,6 +881,10 @@ func (f *fakeCentral) createKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeCentral) getKey(w http.ResponseWriter, r *http.Request) {
+	if f.forbidKeyRead {
+		forbidden(w)
+		return
+	}
 	k, ok := f.keys[r.PathValue("id")]
 	if !ok {
 		f.missing(w, r.PathValue("id"))

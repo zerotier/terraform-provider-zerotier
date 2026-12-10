@@ -278,6 +278,7 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	// Save the ID now so a failed update leaves a tainted resource rather than
 	// an orphaned network.
 	resp.Diagnostics.Append(resp.State.Set(ctx, networkToModel(network))...)
+	resp.Diagnostics.Append(saveAncestors(ctx, resp.Private, r.lookupAncestors(ctx, "", network.NetworkGroupId))...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -303,7 +304,9 @@ func (r *networkResource) Read(ctx context.Context, req resource.ReadRequest, re
 	res, err := api.GetNetworkWithResponse(ctx, state.ID.ValueString())
 	network, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 	if err != nil {
-		if removeIfGone(ctx, err, "Network", state.ID.ValueString(), resp) {
+		anc := loadAncestors(ctx, req.Private)
+		cs := []container{groupContainer(state.NetworkGroupID.ValueString()), orgContainer(anc.OrgID)}
+		if r.readGone(ctx, err, "Network", state.ID.ValueString(), cs, resp) {
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read network", err.Error())
@@ -317,6 +320,7 @@ func (r *networkResource) Read(ctx context.Context, req resource.ReadRequest, re
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, networkToModel(network))...)
+	resp.Diagnostics.Append(r.backfillAncestors(ctx, resp.Private, "", network.NetworkGroupId)...)
 }
 
 func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -361,6 +365,8 @@ func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 }
 
+// ImportState sets only the ID. The Read after the import saves the
+// ancestors.
 func (r *networkResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

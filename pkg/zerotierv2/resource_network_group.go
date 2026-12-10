@@ -101,7 +101,7 @@ func (r *networkGroupResource) Read(ctx context.Context, req resource.ReadReques
 	res, err := api.GetNetworkGroupWithResponse(ctx, state.ID.ValueString())
 	group, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 	if err != nil {
-		if removeIfGone(ctx, err, "Network group", state.ID.ValueString(), resp) {
+		if r.readGone(ctx, err, "Network group", state.ID.ValueString(), []container{orgContainer(state.OrgID.ValueString())}, resp) {
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read network group", err.Error())

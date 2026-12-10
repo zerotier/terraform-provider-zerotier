@@ -17,6 +17,48 @@ import (
 	"github.com/oapi-codegen/runtime"
 )
 
+// Defines values for CheckPermissionRequestResourceType.
+const (
+	CheckPermissionRequestResourceTypeNetwork      CheckPermissionRequestResourceType = "network"
+	CheckPermissionRequestResourceTypeNetworkGroup CheckPermissionRequestResourceType = "network_group"
+	CheckPermissionRequestResourceTypeOrg          CheckPermissionRequestResourceType = "org"
+)
+
+// Valid indicates whether the value is a known member of the CheckPermissionRequestResourceType enum.
+func (e CheckPermissionRequestResourceType) Valid() bool {
+	switch e {
+	case CheckPermissionRequestResourceTypeNetwork:
+		return true
+	case CheckPermissionRequestResourceTypeNetworkGroup:
+		return true
+	case CheckPermissionRequestResourceTypeOrg:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CheckPermissionResponseResourceType.
+const (
+	CheckPermissionResponseResourceTypeNetwork      CheckPermissionResponseResourceType = "network"
+	CheckPermissionResponseResourceTypeNetworkGroup CheckPermissionResponseResourceType = "network_group"
+	CheckPermissionResponseResourceTypeOrg          CheckPermissionResponseResourceType = "org"
+)
+
+// Valid indicates whether the value is a known member of the CheckPermissionResponseResourceType enum.
+func (e CheckPermissionResponseResourceType) Valid() bool {
+	switch e {
+	case CheckPermissionResponseResourceTypeNetwork:
+		return true
+	case CheckPermissionResponseResourceTypeNetworkGroup:
+		return true
+	case CheckPermissionResponseResourceTypeOrg:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for IamLeafPrincipalType.
 const (
 	IamLeafPrincipalTypeTeam IamLeafPrincipalType = "team"
@@ -106,6 +148,39 @@ type BadRequestResponse struct {
 	// Message Human-readable error summary
 	Message string `json:"message"`
 }
+
+// CheckPermissionRequest defines model for CheckPermissionRequest.
+type CheckPermissionRequest struct {
+	// Permission The permission to check
+	Permission string `json:"permission"`
+
+	// ResourceId The ID of the resource to check permissions for
+	ResourceId string `json:"resourceId"`
+
+	// ResourceType The type of resource to check permissions for
+	ResourceType CheckPermissionRequestResourceType `json:"resourceType"`
+}
+
+// CheckPermissionRequestResourceType The type of resource to check permissions for
+type CheckPermissionRequestResourceType string
+
+// CheckPermissionResponse defines model for CheckPermissionResponse.
+type CheckPermissionResponse struct {
+	// Allowed Whether the permission is allowed
+	Allowed bool `json:"allowed"`
+
+	// Permission The permission that was checked
+	Permission string `json:"permission"`
+
+	// ResourceId The ID of the resource that was checked
+	ResourceId string `json:"resourceId"`
+
+	// ResourceType The type of resource that was checked
+	ResourceType CheckPermissionResponseResourceType `json:"resourceType"`
+}
+
+// CheckPermissionResponseResourceType The type of resource that was checked
+type CheckPermissionResponseResourceType string
 
 // CreateApiKeyRequest defines model for CreateApiKeyRequest.
 type CreateApiKeyRequest struct {
@@ -547,6 +622,9 @@ type ListOrgsParams struct {
 	Stats *bool `form:"stats,omitempty" json:"stats,omitempty"`
 }
 
+// CheckPermissionsJSONBody defines parameters for CheckPermissions.
+type CheckPermissionsJSONBody = []CheckPermissionRequest
+
 // UpdateApiKeyJSONRequestBody defines body for UpdateApiKey for application/json ContentType.
 type UpdateApiKeyJSONRequestBody = UpdateApiKeyRequest
 
@@ -576,6 +654,9 @@ type UpdateServiceAccountJSONRequestBody = UpdateServiceAccountRequest
 
 // CreateApiKeyJSONRequestBody defines body for CreateApiKey for application/json ContentType.
 type CreateApiKeyJSONRequestBody = CreateApiKeyRequest
+
+// CheckPermissionsJSONRequestBody defines body for CheckPermissions for application/json ContentType.
+type CheckPermissionsJSONRequestBody = CheckPermissionsJSONBody
 
 // RequestEditorFn is the function signature for the RequestEditor callback function
 type RequestEditorFn func(ctx context.Context, req *http.Request) error
@@ -928,6 +1009,24 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /api/v2/service-account/{id}/api-key (the `CreateApiKey` operationId).
 	CreateApiKey(ctx context.Context, id string, body CreateApiKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CheckPermissionsWithBody Check permissions
+	//
+	// Batch-checks whether the authenticated user has specific permissions on one or more resources.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /api/v2/user/check-permissions (the `CheckPermissions` operationId).
+	CheckPermissionsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CheckPermissions Check permissions
+	//
+	// Batch-checks whether the authenticated user has specific permissions on one or more resources.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /api/v2/user/check-permissions (the `CheckPermissions` operationId).
+	CheckPermissions(ctx context.Context, body CheckPermissionsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 }
 
 // DeleteApiKey Delete API key
@@ -1538,6 +1637,44 @@ func (c *Client) CreateApiKeyWithBody(ctx context.Context, id string, contentTyp
 // Corresponds with POST /api/v2/service-account/{id}/api-key (the `CreateApiKey` operationId).
 func (c *Client) CreateApiKey(ctx context.Context, id string, body CreateApiKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewCreateApiKeyRequest(c.Server, id, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CheckPermissionsWithBody Check permissions
+//
+// Batch-checks whether the authenticated user has specific permissions on one or more resources.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /api/v2/user/check-permissions (the `CheckPermissions` operationId).
+func (c *Client) CheckPermissionsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCheckPermissionsRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CheckPermissions Check permissions
+//
+// Batch-checks whether the authenticated user has specific permissions on one or more resources.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /api/v2/user/check-permissions (the `CheckPermissions` operationId).
+func (c *Client) CheckPermissions(ctx context.Context, body CheckPermissionsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCheckPermissionsRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -2573,6 +2710,46 @@ func NewCreateApiKeyRequestWithBody(server string, id string, contentType string
 	return req, nil
 }
 
+// NewCheckPermissionsRequest calls the generic CheckPermissions builder with application/json body
+func NewCheckPermissionsRequest(server string, body CheckPermissionsJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewCheckPermissionsRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewCheckPermissionsRequestWithBody constructs an http.Request for the CheckPermissions method, with any body, and a specified content type
+func NewCheckPermissionsRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/api/v2/user/check-permissions")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 func (c *Client) applyEditors(ctx context.Context, req *http.Request, additionalEditors []RequestEditorFn) error {
 	for _, r := range c.RequestEditors {
 		if err := r(ctx, req); err != nil {
@@ -2922,6 +3099,24 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /api/v2/service-account/{id}/api-key (the `CreateApiKey` operationId).
 	CreateApiKeyWithResponse(ctx context.Context, id string, body CreateApiKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateApiKeyResponse, error)
+
+	// CheckPermissionsWithBodyWithResponse Check permissions
+	//
+	// Batch-checks whether the authenticated user has specific permissions on one or more resources.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/v2/user/check-permissions (the `CheckPermissions` operationId).
+	CheckPermissionsWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CheckPermissionsResponse, error)
+
+	// CheckPermissionsWithResponse Check permissions
+	//
+	// Batch-checks whether the authenticated user has specific permissions on one or more resources.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/v2/user/check-permissions (the `CheckPermissions` operationId).
+	CheckPermissionsWithResponse(ctx context.Context, body CheckPermissionsJSONRequestBody, reqEditors ...RequestEditorFn) (*CheckPermissionsResponse, error)
 }
 
 type DeleteApiKeyResponse struct {
@@ -4552,6 +4747,82 @@ func (r CreateApiKeyResponse) ContentType() string {
 	return ""
 }
 
+type CheckPermissionsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *[]CheckPermissionResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *N400
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *N401
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *N403
+	// JSON413 the response for an HTTP 413 `application/json` response
+	JSON413 *N413
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *N500
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r CheckPermissionsResponse) GetJSON200() *[]CheckPermissionResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r CheckPermissionsResponse) GetJSON400() *N400 {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r CheckPermissionsResponse) GetJSON401() *N401 {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r CheckPermissionsResponse) GetJSON403() *N403 {
+	return r.JSON403
+}
+
+// GetJSON413 returns the response for an HTTP 413 `application/json` response
+func (r CheckPermissionsResponse) GetJSON413() *N413 {
+	return r.JSON413
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r CheckPermissionsResponse) GetJSON500() *N500 {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r CheckPermissionsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r CheckPermissionsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r CheckPermissionsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r CheckPermissionsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // DeleteApiKeyWithResponse Delete API key
 //
 // Permanently revoke and delete an API key. Requests using this key will immediately fail.
@@ -5060,6 +5331,36 @@ func (c *ClientWithResponses) CreateApiKeyWithResponse(ctx context.Context, id s
 		return nil, err
 	}
 	return ParseCreateApiKeyResponse(rsp)
+}
+
+// CheckPermissionsWithBodyWithResponse Check permissions
+//
+// Batch-checks whether the authenticated user has specific permissions on one or more resources.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/v2/user/check-permissions (the `CheckPermissions` operationId).
+func (c *ClientWithResponses) CheckPermissionsWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CheckPermissionsResponse, error) {
+	rsp, err := c.CheckPermissionsWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCheckPermissionsResponse(rsp)
+}
+
+// CheckPermissionsWithResponse Check permissions
+//
+// Batch-checks whether the authenticated user has specific permissions on one or more resources.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/v2/user/check-permissions (the `CheckPermissions` operationId).
+func (c *ClientWithResponses) CheckPermissionsWithResponse(ctx context.Context, body CheckPermissionsJSONRequestBody, reqEditors ...RequestEditorFn) (*CheckPermissionsResponse, error) {
+	rsp, err := c.CheckPermissions(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCheckPermissionsResponse(rsp)
 }
 
 // ParseDeleteApiKeyResponse parses an HTTP response from a DeleteApiKeyWithResponse call
@@ -6309,6 +6610,67 @@ func ParseCreateApiKeyResponse(rsp *http.Response) (*CreateApiKeyResponse, error
 	switch {
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
 		var dest NewApiKeyResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest N413
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON413 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseCheckPermissionsResponse parses an HTTP response from a CheckPermissionsWithResponse call
+func ParseCheckPermissionsResponse(rsp *http.Response) (*CheckPermissionsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &CheckPermissionsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest []CheckPermissionResponse
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

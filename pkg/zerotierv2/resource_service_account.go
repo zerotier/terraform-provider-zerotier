@@ -125,7 +125,9 @@ func (r *serviceAccountResource) Read(ctx context.Context, req resource.ReadRequ
 	res, err := api.GetServiceAccountWithResponse(ctx, state.ID.ValueString())
 	sa, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 	if err != nil {
-		if removeIfGone(ctx, err, "Service account", state.ID.ValueString(), resp) {
+		// Parse the org from the ID: after an import, org_id is not in state yet.
+		cs := []container{accountsContainer(orgFromServiceAccountID(state.ID.ValueString()))}
+		if r.readGone(ctx, err, "Service account", state.ID.ValueString(), cs, resp) {
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read service account", err.Error())

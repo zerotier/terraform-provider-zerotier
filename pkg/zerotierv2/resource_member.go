@@ -164,6 +164,7 @@ func (r *memberResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, memberToModel(member))...)
+	resp.Diagnostics.Append(saveAncestors(ctx, resp.Private, r.lookupAncestors(ctx, plan.NetworkID.ValueString(), ""))...)
 }
 
 func (r *memberResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -177,7 +178,9 @@ func (r *memberResource) Read(ctx context.Context, req resource.ReadRequest, res
 	res, err := api.GetNetworkMemberWithResponse(ctx, state.NetworkID.ValueString(), state.DeviceID.ValueString())
 	member, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 	if err != nil {
-		if removeIfGone(ctx, err, "Member", state.ID.ValueString(), resp) {
+		anc := loadAncestors(ctx, req.Private)
+		cs := []container{groupContainer(anc.GroupID), orgContainer(anc.OrgID)}
+		if r.readGone(ctx, err, "Member", state.ID.ValueString(), cs, resp) {
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read member", err.Error())
@@ -185,6 +188,7 @@ func (r *memberResource) Read(ctx context.Context, req resource.ReadRequest, res
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, memberToModel(member))...)
+	resp.Diagnostics.Append(r.backfillAncestors(ctx, resp.Private, state.NetworkID.ValueString(), "")...)
 }
 
 func (r *memberResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -220,6 +224,7 @@ func (r *memberResource) Delete(ctx context.Context, req resource.DeleteRequest,
 }
 
 // ImportState accepts `<network_id>/<device_id>` or `<network_id>-<device_id>`.
+// The Read after the import saves the ancestors.
 func (r *memberResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	networkID, deviceID, ok := strings.Cut(req.ID, "/")
 	if !ok {

@@ -44,21 +44,6 @@ func (r *baseResource) api(diags *diag.Diagnostics) *centralv2.ClientWithRespons
 	return r.client
 }
 
-// removeIfGone drops a resource deleted outside Terraform from state and
-// reports whether it did. See isGone for why 403 counts as gone.
-func removeIfGone(ctx context.Context, err error, kind, id string, resp *resource.ReadResponse) bool {
-	if !isGone(err) {
-		return false
-	}
-
-	resp.Diagnostics.AddWarning(
-		fmt.Sprintf("%s %s no longer found", kind, id),
-		fmt.Sprintf("Central V2 returned %q when reading it, so it is assumed to have been deleted outside Terraform and will be planned for creation. If the API key has lost access instead, creating it again will fail with the same error.", err),
-	)
-	resp.State.RemoveResource(ctx)
-	return true
-}
-
 func timeString(t time.Time) types.String {
 	if t.IsZero() {
 		return types.StringValue("")

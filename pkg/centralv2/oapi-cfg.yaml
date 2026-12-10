@@ -31,3 +31,4 @@ output-options:
     - getApiKey
     - updateApiKey
     - deleteApiKey
+    - checkPermissions
