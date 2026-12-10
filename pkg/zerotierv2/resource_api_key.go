@@ -153,7 +153,7 @@ func (r *apiKeyResource) Read(ctx context.Context, req resource.ReadRequest, res
 			r.readForbidden(ctx, api, err, state, resp)
 			return
 		}
-		if r.readGone(ctx, err, "API key", state.ID.ValueString(), nil, resp) {
+		if r.readGone(ctx, err, "API key", state.ID.ValueString(), getAPIKey(api, state.ID.ValueString()), nil, resp) {
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read API key", err.Error())
@@ -163,9 +163,10 @@ func (r *apiKeyResource) Read(ctx context.Context, req resource.ReadRequest, res
 	resp.Diagnostics.Append(resp.State.Set(ctx, apiKeyFromResponse(key, state))...)
 }
 
-// readForbidden handles a 403 for the key. The service account lists its
-// keys, and a deleted key leaves the list (F5). So a readable service account
-// answers the question without a permission check.
+// readForbidden handles a 403 or a JSON 404 for the key. The service account
+// lists its keys, and a deleted key leaves the list (F5). So a readable
+// service account answers the question without a permission check. Before
+// it removes the key, the provider reads the key again (see confirmGone).
 func (r *apiKeyResource) readForbidden(ctx context.Context, api *centralv2.ClientWithResponses, keyErr error, state apiKeyModel, resp *resource.ReadResponse) {
 	const kind = "API key"
 	keyID := state.ID.ValueString()
@@ -176,33 +177,40 @@ func (r *apiKeyResource) readForbidden(ctx context.Context, api *centralv2.Clien
 		return
 	}
 
+	getKey := getAPIKey(api, keyID)
 	res, err := api.GetServiceAccountWithResponse(ctx, saID)
 	sa, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 	switch {
+	case err == nil && sa.Id != saID:
+		// The list of another account says nothing about this key.
+		addNotSureDetail(&resp.Diagnostics, kind, keyID, fmt.Sprintf(apiKeyOtherAccountDetail, saID))
 	case err == nil:
 		if slices.ContainsFunc(sa.ApiKeys, func(k centralv2.ApiKeyResponse) bool { return k.Id == keyID }) {
 			addNotSureDetail(&resp.Diagnostics, kind, keyID, apiKeyListedDetail)
 			return
 		}
-		removeGone(ctx, kind, keyID, fmt.Sprintf("Central V2 returned 403 when reading it, and service account %s does not list it.", saID), resp)
+		removeConfirmed(ctx, kind, keyID, fmt.Sprintf("Central V2 returned %d when reading it, and service account %s does not list it.", statusOf(keyErr), saID), getKey, resp)
 	case classify(err) == errForbidden:
-		r.readGone(ctx, keyErr, kind, keyID, []container{accountsContainer(orgFromServiceAccountID(saID))}, resp)
+		r.readGone(ctx, keyErr, kind, keyID, getKey, []container{accountsContainer(orgFromServiceAccountID(saID))}, resp)
 	case classify(err) == errGone:
 		// Deleting a service account deletes its keys.
-		removeGone(ctx, kind, keyID, fmt.Sprintf("Central V2 returned 403 when reading it, and its service account %s no longer exists.", saID), resp)
+		removeConfirmed(ctx, kind, keyID, fmt.Sprintf("Central V2 returned %d when reading it, and its service account %s no longer exists.", statusOf(keyErr), saID), getKey, resp)
 	default:
 		addNotSureDetail(&resp.Diagnostics, kind, keyID, fmt.Sprintf(apiKeyAccountErrorDetail, saID, err))
 	}
 }
 
-// Details for an API key that returned 403 when no permission check ran.
+// Details for an API key that returned 403 or 404 when no permission check
+// ran.
 const (
-	apiKeyNoAccountDetail = "Central V2 answered 403 for this API key, and the state has no service account ID to check against. " +
+	apiKeyNoAccountDetail = "Central V2 answered 403 or 404 for this API key, and the state has no service account ID to check against. " +
 		"Run `terraform apply -refresh-only` with a key that can read it, or remove it with `terraform state rm`."
-	apiKeyListedDetail = "Central V2 answered 403 for this API key, but its service account still lists the key. " +
+	apiKeyListedDetail = "Central V2 answered 403 or 404 for this API key, but its service account still lists the key. " +
 		"The key in the provider configuration cannot read it."
-	apiKeyAccountErrorDetail = "Central V2 answered 403 for this API key, and the provider could not read service account %s to check its key list: %s. " +
+	apiKeyAccountErrorDetail = "Central V2 answered 403 or 404 for this API key, and the provider could not read service account %s to check its key list: %s. " +
 		"If the key was deleted, remove it from state with `terraform state rm`."
+	apiKeyOtherAccountDetail = "Central V2 answered 403 or 404 for this API key. The read of service account %s returned another service account, " +
+		"so its key list cannot show if the key was deleted. If the key was deleted, remove it from state with `terraform state rm`."
 )
 
 func (r *apiKeyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -236,14 +244,19 @@ func (r *apiKeyResource) Delete(ctx context.Context, req resource.DeleteRequest,
 
 	id := state.ID.ValueString()
 	res, err := api.DeleteApiKeyWithResponse(ctx, id)
-	get := func(ctx context.Context) error {
+	cs := []container{accountsContainer(orgFromServiceAccountID(state.ServiceAccountID.ValueString()))}
+	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), getAPIKey(api, id), cs); err != nil {
+		addDeleteError(&resp.Diagnostics, "Unable to delete API key", "API key", id, err)
+	}
+}
+
+// getAPIKey returns a function that reads the API key again. Gone detection
+// uses it.
+func getAPIKey(api *centralv2.ClientWithResponses, id string) func(context.Context) error {
+	return func(ctx context.Context) error {
 		res, err := api.GetApiKeyWithResponse(ctx, id)
 		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 		return err
-	}
-	cs := []container{accountsContainer(orgFromServiceAccountID(state.ServiceAccountID.ValueString()))}
-	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), get, cs); err != nil {
-		addDeleteError(&resp.Diagnostics, "Unable to delete API key", "API key", id, err)
 	}
 }
 

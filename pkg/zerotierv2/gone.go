@@ -17,11 +17,12 @@ import (
 //
 // Central V2 returns the same 403 for a deleted object, for an ID that never
 // existed and for an object the API key cannot access (F1). So a 403 alone
-// does not prove a delete. On a 403, readGone asks Central if the key can
-// create children in the object's container (F14). A key that can create
-// children can read and delete every child (F16). So if the answer is
-// "allowed", the 403 means that the object does not exist. Delete uses the
-// same check in deleteGone, after a GET of the object.
+// does not prove a delete. A JSON 404 does not either: a gateway sends one
+// for an unknown route. On a 403 or a JSON 404, readGone asks Central if the
+// key can create children in the object's container (F14). A key that can
+// create children can read and delete every child (F16). So if the answer is
+// "allowed" and a second read is again forbidden, the object does not exist.
+// Delete uses the same check in deleteGone, after a GET of the object.
 
 // ancestorsKey is the private state key for the ancestors of an object.
 const ancestorsKey = "ancestors"
@@ -170,32 +171,76 @@ func asked(body []centralv2.CheckPermissionRequest, p centralv2.CheckPermissionR
 	return false
 }
 
-// notSureDetail explains why the provider keeps an object that returned 403.
-const notSureDetail = `Central V2 returned 403 for this object, and the API key cannot create objects in its parent. ` +
+// notSureDetail explains why the provider keeps an object that returned 403
+// or 404. It also shows when no parent ID is known and when the check failed.
+const notSureDetail = `Central V2 returned 403 or 404 for this object, ` +
+	`and the provider could not confirm that the API key can create objects in its parent. ` +
 	`Either the object was deleted, or the key lost access to it. ` +
 	`If it was deleted, remove it from state with "terraform state rm <address>".`
 
+// foundAgainDetail explains why the provider keeps an object that a second
+// read found after the permission check said "allowed".
+const foundAgainDetail = `Central V2 returned 403 or 404 for this object, but a second read found it. ` +
+	`The access of the API key changed during the check. The state did not change. Run the command again.`
+
 // readGone handles a Read error that can mean "the object is gone". It
 // returns false when err says nothing about that, and the caller reports err.
+// get reads the object again.
 //
 //   - errGone: a warning, and the object leaves the state.
-//   - errForbidden: the probe on cs. "Allowed" means gone, as above.
-//     Otherwise the state stays and Read fails, so that plan and apply stop.
-func (r *baseResource) readGone(ctx context.Context, err error, kind, id string, cs []container, resp *resource.ReadResponse) bool {
+//   - errForbidden: the probe on cs. "Allowed" and a second forbidden read
+//     mean gone, as above. Otherwise the state stays and Read fails, so that
+//     plan and apply stop.
+func (r *baseResource) readGone(ctx context.Context, err error, kind, id string, get func(context.Context) error, cs []container, resp *resource.ReadResponse) bool {
 	switch classify(err) {
 	case errGone:
 		removeGone(ctx, kind, id, fmt.Sprintf("Central V2 answered %q when reading it.", err), resp)
 		return true
 	case errForbidden:
 		allowed, probeErr := r.canCreateIn(ctx, cs)
-		if allowed {
-			removeGone(ctx, kind, id, "Central V2 returned 403 when reading it, and the API key can create objects in its parent. So the object no longer exists.", resp)
+		if !allowed {
+			addNotSure(&resp.Diagnostics, kind, id, probeErr)
 			return true
 		}
-		addNotSure(&resp.Diagnostics, kind, id, probeErr)
+		reason := fmt.Sprintf("Central V2 returned %d when reading it, and the API key can create objects in its parent. "+
+			"So the object no longer exists.", statusOf(err))
+		removeConfirmed(ctx, kind, id, reason, get, resp)
 		return true
 	}
 	return false
+}
+
+// errFoundAgain: the second read in confirmGone found the object.
+var errFoundAgain = errors.New("a second read found the object")
+
+// confirmGone reads the object a second time. An admin can give the key its
+// role between the first read and the permission check. The check then says
+// "allowed", but the object exists. confirmGone returns nil when the second
+// read is forbidden or gone again, errFoundAgain when it finds the object,
+// and else the error of the read.
+func confirmGone(ctx context.Context, get func(context.Context) error) error {
+	err := get(ctx)
+	if err == nil {
+		return errFoundAgain
+	}
+	if c := classify(err); c == errForbidden || c == errGone {
+		return nil
+	}
+	return err
+}
+
+// removeConfirmed removes the object from state when confirmGone proves that
+// it is gone. Otherwise it reports why the state stays.
+func removeConfirmed(ctx context.Context, kind, id, reason string, get func(context.Context) error, resp *resource.ReadResponse) {
+	switch err := confirmGone(ctx, get); {
+	case err == nil:
+		removeGone(ctx, kind, id, reason, resp)
+	case errors.Is(err, errFoundAgain):
+		addNotSureDetail(&resp.Diagnostics, kind, id, foundAgainDetail)
+	default:
+		addNotSureDetail(&resp.Diagnostics, kind, id,
+			"The provider read the object again to confirm the delete, and the read failed: "+err.Error())
+	}
 }
 
 // removeGone drops an object that was deleted outside Terraform from state.
@@ -207,23 +252,27 @@ func removeGone(ctx context.Context, kind, id, reason string, resp *resource.Rea
 	resp.State.RemoveResource(ctx)
 }
 
-// addNotSure reports a 403 that the permission check cannot explain. The
-// state is not changed.
+// addNotSure reports a 403 or 404 that the permission check cannot explain.
+// The state is not changed.
 func addNotSure(diags *diag.Diagnostics, kind, id string, probeErr error) {
 	addNotSureDetail(diags, kind, id, (&notSureError{probeErr: probeErr}).Error())
 }
 
-// addNotSureDetail reports a 403 that the provider cannot explain, with a
-// detail for the check that ran. The state is not changed.
+// addNotSureDetail reports a 403 or 404 that the provider cannot explain,
+// with a detail for the check that ran. The state is not changed.
 func addNotSureDetail(diags *diag.Diagnostics, kind, id, detail string) {
 	diags.AddError(fmt.Sprintf("Unable to confirm that %s %s was deleted", kind, id), detail)
 }
 
-// errCannotDelete: the DELETE returned 403, but a GET still found the object.
-var errCannotDelete = errors.New("the API key cannot delete this object (403)")
+// cannotDeleteError: the DELETE returned status (403 or 404), but a GET
+// still found the object.
+func cannotDeleteError(status int) error {
+	return fmt.Errorf("the API key cannot delete this object (%d)", status)
+}
 
-// notSureError: the DELETE and the GET returned 403, and the permission
-// check did not say "allowed". probeErr is the error of the check, if any.
+// notSureError: the DELETE and the GET returned 403 or 404, and the
+// permission check did not say "allowed". probeErr is the error of the
+// check, if any.
 type notSureError struct {
 	probeErr error
 }
@@ -241,7 +290,8 @@ func (e *notSureError) Error() string {
 //
 // A read-only key gets 403 on DELETE while the object exists (F17). So a 403
 // is not "gone" until a GET also fails. The GET is a normal request, with
-// the retry for the 500 window after a delete (F6).
+// the retry for the 500 window after a delete (F6). After the permission
+// check says "allowed", confirmGone reads the object one more time.
 func (r *baseResource) deleteGone(ctx context.Context, deleteErr error, get func(context.Context) error, cs []container) error {
 	switch classify(deleteErr) {
 	case errGone:
@@ -252,17 +302,21 @@ func (r *baseResource) deleteGone(ctx context.Context, deleteErr error, get func
 
 	getErr := get(ctx)
 	if getErr == nil {
-		return errCannotDelete
+		return cannotDeleteError(statusOf(deleteErr))
 	}
 	switch classify(getErr) {
 	case errGone:
 		return nil
 	case errForbidden:
 		allowed, probeErr := r.canCreateIn(ctx, cs)
-		if allowed {
-			return nil
+		if !allowed {
+			return &notSureError{probeErr: probeErr}
 		}
-		return &notSureError{probeErr: probeErr}
+		err := confirmGone(ctx, get)
+		if errors.Is(err, errFoundAgain) {
+			return cannotDeleteError(statusOf(deleteErr))
+		}
+		return err
 	}
 	return getErr
 }

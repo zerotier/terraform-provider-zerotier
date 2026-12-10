@@ -89,14 +89,16 @@ const (
 	errOther errClass = iota
 	// errGone: Central says that the object does not exist.
 	errGone
-	// errForbidden: a 403. Central returns it for a deleted object, for an
-	// ID that never existed and for an object the key cannot access (F1).
+	// errForbidden: a 403, or a 404 with a JSON body. Central returns a 403
+	// for a deleted object, for an ID that never existed and for an object
+	// the key cannot access. Central never sent a JSON 404, but a gateway
+	// sends one for an unknown route. Neither proves that the object is gone.
 	errForbidden
 )
 
-// classify sorts err. A 400 with an "unknown <object>" code (F7) and a 404
-// with a Central JSON body are gone. A 404 with any other body comes from a
-// wrong path or a proxy (F2), so it is errOther.
+// classify sorts err. Only a 400 with an "unknown <object>" code is gone. A
+// 404 with plain text comes from a wrong path, so it is errOther.
+// classify(nil) is errOther: the callers check for nil first.
 func classify(err error) errClass {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
@@ -111,10 +113,19 @@ func classify(err error) errClass {
 		}
 	case http.StatusNotFound:
 		if apiErr.centralBody {
-			return errGone
+			return errForbidden
 		}
 	}
 	return errOther
+}
+
+// statusOf returns the HTTP status of an API error, or 0 for another error.
+func statusOf(err error) int {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode
+	}
+	return 0
 }
 
 // check returns nil when the request succeeded (json200 != nil), otherwise

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +36,10 @@ func TestClassify(t *testing.T) {
 		{"403", http.StatusForbidden, `{"message":"403 Forbidden"}`, errForbidden},
 		{"400 unknown member", http.StatusBadRequest, `{"code":4101,"message":"unknown network member"}`, errGone},
 		{"400 other code", http.StatusBadRequest, `{"code":1000,"message":"invalid request"}`, errOther},
-		{"404 Central JSON", http.StatusNotFound, `{"message":"not found"}`, errGone},
+		// Production never sent a JSON 404. A gateway sends one for an
+		// unknown route, so it needs the same proof as a 403.
+		{"404 Central JSON", http.StatusNotFound, `{"message":"not found"}`, errForbidden},
+		{"404 gateway JSON", http.StatusNotFound, `{"message":"no Route matched with those values"}`, errForbidden},
 		{"404 plain text", http.StatusNotFound, "404 page not found", errOther},
 		{"500", http.StatusInternalServerError, `{"message":"500 Internal error"}`, errOther},
 	}
@@ -70,6 +74,7 @@ func groupReadResponse(t *testing.T) *fwresource.ReadResponse {
 
 func TestReadGone(t *testing.T) {
 	forbiddenErr := newAPIError(&http.Response{StatusCode: http.StatusForbidden}, []byte(`{"message":"403 Forbidden"}`))
+	notFoundErr := newAPIError(&http.Response{StatusCode: http.StatusNotFound}, []byte(`{"message":"no Route matched with those values"}`))
 	unknownMember := newAPIError(&http.Response{StatusCode: http.StatusBadRequest}, []byte(`{"code":4101,"message":"unknown network member"}`))
 	serverErr := newAPIError(&http.Response{StatusCode: http.StatusInternalServerError}, []byte(`{"message":"500 Internal error"}`))
 
@@ -79,9 +84,11 @@ func TestReadGone(t *testing.T) {
 		permFail    bool
 		err         error
 		containers  []container
+		recheck     error // the answer to the second GET; nil means "found"
 		wantHandled bool
 		wantRemoved bool
 		wantProbe   bool
+		wantRecheck bool
 		wantDiag    diag.Severity
 		wantSummary string
 		wantDetail  []string
@@ -94,9 +101,44 @@ func TestReadGone(t *testing.T) {
 		},
 		{
 			name: "403 and the key can create in the parent", key: roleAdmin, err: forbiddenErr,
-			containers:  []container{orgContainer(testOrgID)},
-			wantHandled: true, wantRemoved: true, wantProbe: true,
+			containers: []container{orgContainer(testOrgID)}, recheck: forbiddenErr,
+			wantHandled: true, wantRemoved: true, wantProbe: true, wantRecheck: true,
 			wantDiag: diag.SeverityWarning, wantSummary: "Network group g1 no longer found",
+			wantDetail: []string{"returned 403"},
+		},
+		{
+			name: "403, the key can create, and the second read says gone", key: roleAdmin, err: forbiddenErr,
+			containers: []container{orgContainer(testOrgID)}, recheck: unknownMember,
+			wantHandled: true, wantRemoved: true, wantProbe: true, wantRecheck: true,
+			wantDiag: diag.SeverityWarning, wantSummary: "Network group g1 no longer found",
+		},
+		{
+			name: "403, the key can create, and the second read finds the object", key: roleAdmin, err: forbiddenErr,
+			containers: []container{orgContainer(testOrgID)}, recheck: nil,
+			wantHandled: true, wantRemoved: false, wantProbe: true, wantRecheck: true,
+			wantDiag: diag.SeverityError, wantSummary: "Unable to confirm that Network group g1 was deleted",
+			wantDetail: []string{foundAgainDetail},
+		},
+		{
+			name: "403, the key can create, and the second read fails", key: roleAdmin, err: forbiddenErr,
+			containers: []container{orgContainer(testOrgID)}, recheck: serverErr,
+			wantHandled: true, wantRemoved: false, wantProbe: true, wantRecheck: true,
+			wantDiag: diag.SeverityError, wantSummary: "Unable to confirm that Network group g1 was deleted",
+			wantDetail: []string{"500"},
+		},
+		{
+			name: "JSON 404 and the key can create in the parent", key: roleAdmin, err: notFoundErr,
+			containers: []container{orgContainer(testOrgID)}, recheck: notFoundErr,
+			wantHandled: true, wantRemoved: true, wantProbe: true, wantRecheck: true,
+			wantDiag: diag.SeverityWarning, wantSummary: "Network group g1 no longer found",
+			wantDetail: []string{"returned 404"},
+		},
+		{
+			name: "JSON 404 and the key cannot create in the parent", key: roleNone, err: notFoundErr,
+			containers:  []container{orgContainer(testOrgID)},
+			wantHandled: true, wantRemoved: false, wantProbe: true,
+			wantDiag: diag.SeverityError, wantSummary: "Unable to confirm that Network group g1 was deleted",
+			wantDetail: []string{notSureDetail},
 		},
 		{
 			name: "403 and the key cannot create in the parent", key: roleNone, err: forbiddenErr,
@@ -110,7 +152,8 @@ func TestReadGone(t *testing.T) {
 			containers:  []container{orgContainer(""), groupContainer("")},
 			wantHandled: true, wantRemoved: false, wantProbe: false,
 			wantDiag: diag.SeverityError, wantSummary: "Unable to confirm that Network group g1 was deleted",
-			wantDetail: []string{notSureDetail},
+			// No check ran, so the text must not say that the key cannot create.
+			wantDetail: []string{notSureDetail, "could not confirm that the API key can create objects in its parent"},
 		},
 		{
 			name: "403 and the probe fails", key: roleAdmin, permFail: true, err: forbiddenErr,
@@ -138,8 +181,10 @@ func TestReadGone(t *testing.T) {
 			}
 			r := &baseResource{client: client}
 			resp := groupReadResponse(t)
+			var rechecks int
+			get := func(context.Context) error { rechecks++; return tc.recheck }
 
-			handled := r.readGone(context.Background(), tc.err, "Network group", "g1", tc.containers, resp)
+			handled := r.readGone(context.Background(), tc.err, "Network group", "g1", get, tc.containers, resp)
 
 			if handled != tc.wantHandled {
 				t.Errorf("handled = %v, want %v", handled, tc.wantHandled)
@@ -151,6 +196,9 @@ func TestReadGone(t *testing.T) {
 			f.lock(func() { probed = slices.Contains(f.requests, "POST "+checkPermissionsPath) })
 			if probed != tc.wantProbe {
 				t.Errorf("probe sent = %v, want %v", probed, tc.wantProbe)
+			}
+			if want := map[bool]int{true: 1}[tc.wantRecheck]; rechecks != want {
+				t.Errorf("second read ran %d times, want %d", rechecks, want)
 			}
 			if !tc.wantHandled {
 				if len(resp.Diagnostics) != 0 {
@@ -746,24 +794,43 @@ func TestEachReadKeepsStateOn403(t *testing.T) {
 	}
 }
 
-// fakeKeyCentral answers GET api-key/{id} with 403 and GET service-account
-// with the given status and body. It records the paths it gets.
-func fakeKeyCentral(t *testing.T, saStatus int, saBody string) (*httptest.Server, *[]string) {
+// fakeKeyCentral answers GET service-account with the given status and
+// body. It answers the n-th GET api-key/{id} with keyAnswers[n]: 200, 403 or
+// 500. With no answers left it repeats the last one, and with none it
+// answers 403. It records the paths it gets.
+func fakeKeyCentral(t *testing.T, saStatus int, saBody string, keyAnswers ...int) (*httptest.Server, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		paths = append(paths, r.Method+" "+r.URL.Path)
+		seen := 0 // the requests to this path so far, this one included
+		for _, p := range paths {
+			if p == r.Method+" "+r.URL.Path {
+				seen++
+			}
+		}
 		mu.Unlock()
+		keyStatus := http.StatusForbidden
+		if n := len(keyAnswers); n > 0 {
+			keyStatus = keyAnswers[min(seen, n)-1]
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasPrefix(r.URL.Path, "/api/v2/service-account/") {
 			w.WriteHeader(saStatus)
 			_, _ = w.Write([]byte(saBody))
 			return
 		}
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"message":"403 Forbidden"}`))
+		w.WriteHeader(keyStatus)
+		switch keyStatus {
+		case http.StatusOK:
+			_, _ = w.Write([]byte(`{"id":"k1","serviceAccountId":"x","description":"","creationTime":"2026-11-03T12:00:00Z","lastModified":"2026-11-03T12:00:00Z"}`))
+		case http.StatusInternalServerError:
+			_, _ = w.Write([]byte(`{"message":"500 Internal error"}`))
+		default:
+			_, _ = w.Write([]byte(`{"message":"403 Forbidden"}`))
+		}
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &paths
@@ -780,48 +847,75 @@ func TestAPIKeyReadForbiddenBranches(t *testing.T) {
 	listedKey := fmt.Sprintf(`{"id":"k1","serviceAccountId":%q,"description":"","creationTime":"2026-11-03T12:00:00Z","lastModified":"2026-11-03T12:00:00Z"}`, saID)
 
 	tests := []struct {
-		name        string
-		saID        string
-		saStatus    int
-		saBody      string
-		wantRemoved bool
-		wantDiag    diag.Severity
-		wantSummary string
-		wantDetail  []string
-		wantSARead  bool
+		name         string
+		saID         string
+		saStatus     int
+		saBody       string
+		keyAnswers   []int
+		wantKeyReads int // 0: do not check
+		wantRemoved  bool
+		wantDiag     diag.Severity
+		wantSummary  string
+		wantDetail   []string
+		wantSARead   bool
 	}{
 		{
-			name: "no service account ID", saID: "",
+			name: "no service account ID", saID: "", wantKeyReads: 1,
 			wantDiag: diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
 			wantDetail: []string{apiKeyNoAccountDetail}, wantSARead: false,
 		},
 		{
 			name: "service account lists the key", saID: saID, saStatus: http.StatusOK, saBody: account(listedKey),
-			wantDiag: diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
+			wantKeyReads: 1,
+			wantDiag:     diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
 			wantDetail: []string{apiKeyListedDetail}, wantSARead: true,
 		},
 		{
 			name: "service account does not list the key", saID: saID, saStatus: http.StatusOK, saBody: account(""),
-			wantRemoved: true, wantDiag: diag.SeverityWarning, wantSummary: "API key k1 no longer found",
-			wantDetail: []string{"does not list it"}, wantSARead: true,
+			wantKeyReads: 2,
+			wantRemoved:  true, wantDiag: diag.SeverityWarning, wantSummary: "API key k1 no longer found",
+			wantDetail: []string{"returned 403", "does not list it"}, wantSARead: true,
+		},
+		{
+			name: "service account does not list the key, but a second read finds it", saID: saID,
+			saStatus: http.StatusOK, saBody: account(""), keyAnswers: []int{http.StatusForbidden, http.StatusOK},
+			wantKeyReads: 2,
+			wantDiag:     diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
+			wantDetail: []string{foundAgainDetail}, wantSARead: true,
+		},
+		{
+			name: "service account answers for another account", saID: saID, saStatus: http.StatusOK,
+			saBody:       strings.Replace(account(""), "ci-bot@", "other@", 1),
+			wantKeyReads: 1,
+			wantDiag:     diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
+			wantDetail: []string{"another service account"}, wantSARead: true,
 		},
 		{
 			name: "service account is gone", saID: saID, saStatus: http.StatusBadRequest,
-			saBody:      `{"code":5101,"message":"unknown service account"}`,
-			wantRemoved: true, wantDiag: diag.SeverityWarning, wantSummary: "API key k1 no longer found",
+			saBody:       `{"code":5101,"message":"unknown service account"}`,
+			wantKeyReads: 2,
+			wantRemoved:  true, wantDiag: diag.SeverityWarning, wantSummary: "API key k1 no longer found",
 			wantDetail: []string{"no longer exists"}, wantSARead: true,
 		},
 		{
+			name: "service account is gone, but the second key read fails", saID: saID, saStatus: http.StatusBadRequest,
+			saBody:     `{"code":5101,"message":"unknown service account"}`,
+			keyAnswers: []int{http.StatusForbidden, http.StatusInternalServerError},
+			wantDiag:   diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
+			wantDetail: []string{"500"}, wantSARead: true,
+		},
+		{
 			name: "service account read fails", saID: saID, saStatus: http.StatusInternalServerError,
-			saBody:   `{"message":"500 Internal error"}`,
-			wantDiag: diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
+			saBody:       `{"message":"500 Internal error"}`,
+			wantKeyReads: 1,
+			wantDiag:     diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
 			wantDetail: []string{"could not read service account " + saID, "500"}, wantSARead: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, paths := fakeKeyCentral(t, tc.saStatus, tc.saBody)
+			srv, paths := fakeKeyCentral(t, tc.saStatus, tc.saBody, tc.keyAnswers...)
 			client, err := newClient(srv.URL, "k", "test", nil)
 			if err != nil {
 				t.Fatal(err)
@@ -836,6 +930,9 @@ func TestAPIKeyReadForbiddenBranches(t *testing.T) {
 
 			if removed := resp.State.Raw.IsNull(); removed != tc.wantRemoved {
 				t.Errorf("removed = %v, want %v", removed, tc.wantRemoved)
+			}
+			if n := countIn(*paths, "GET /api/v2/api-key/k1"); tc.wantKeyReads != 0 && n != tc.wantKeyReads {
+				t.Errorf("read the key %d times, want %d", n, tc.wantKeyReads)
 			}
 			if saRead := slices.Contains(*paths, "GET /api/v2/service-account/"+saID); saRead != tc.wantSARead {
 				t.Errorf("service account read = %v, want %v", saRead, tc.wantSARead)
@@ -860,4 +957,84 @@ func TestAPIKeyReadForbiddenBranches(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A gateway in front of Central can answer a JSON 404 for a live object.
+// The permission check gets the same 404, so the provider is not sure, and
+// the state stays.
+func TestGateway404KeepsState(t *testing.T) {
+	f := newFakeCentral(t)
+	config := goneProvider(f, testAPIKey) + goneGroup + goneNetwork("prod") + goneMember + goneAccountAndKey
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV5ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{Config: config},
+			{
+				PreConfig:   func() { f.lock(func() { f.gateway404 = true }) },
+				Config:      config,
+				ExpectError: unableToConfirm,
+			},
+			{
+				PreConfig: func() { f.lock(func() { f.gateway404 = false }) },
+				Config:    config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: f.expectCounts(1, 1, 1, 1, 1),
+			},
+		},
+	})
+}
+
+// grantDuringCheck makes the fake give key the admin role when a
+// permission check arrives, as an admin who adds a role at that moment.
+// The check itself then says "allowed".
+func grantDuringCheck(f *fakeCentral, key string, armed *atomic.Bool) {
+	f.onRequest = func(_, path string) {
+		if armed.Load() && path == checkPermissionsPath {
+			f.addKey(key, roleAdmin)
+		}
+	}
+}
+
+// The key gets its role between the first GET and the permission check.
+// The check says "allowed", but the object exists. The second GET finds it,
+// so the state stays.
+func TestAccessGrantedDuringReadCheck(t *testing.T) {
+	f := newFakeCentral(t)
+	f.addKey("late", roleNone)
+	var armed atomic.Bool
+	grantDuringCheck(f, "late", &armed)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV5ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{Config: goneProvider(f, testAPIKey) + goneGroup},
+			{
+				PreConfig:   func() { armed.Store(true) },
+				Config:      goneProvider(f, "late") + goneGroup,
+				ExpectError: regexp.MustCompile(`(?s)Unable to confirm that Network group.*second read found it`),
+			},
+			{
+				PreConfig: func() { armed.Store(false) },
+				Config:    goneProvider(f, "late") + goneGroup,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: f.expectCounts(1, 0, 0, 0, 0),
+			},
+		},
+	})
+}
+
+// countIn counts the elements of list equal to s.
+func countIn(list []string, s string) int {
+	n := 0
+	for _, v := range list {
+		if v == s {
+			n++
+		}
+	}
+	return n
 }

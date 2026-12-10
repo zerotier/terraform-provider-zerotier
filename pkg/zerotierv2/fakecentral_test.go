@@ -72,6 +72,9 @@ type fakeCentral struct {
 	// forbidKeyRead: GET api-key/{id} returns 403 for every key. The
 	// service account still lists its keys.
 	forbidKeyRead bool
+	// gateway404: a gateway in front of Central answers every request
+	// except GET /api/v2/org with a JSON 404, as for an unknown route.
+	gateway404 bool
 
 	// Records for tests. Read them inside f.lock.
 	requests     []string // "METHOD path" for each request
@@ -241,6 +244,10 @@ func newFakeCentral(t *testing.T) *fakeCentral {
 		defer f.mu.Unlock()
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path)
 
+		if f.gateway404 && r.URL.Path != "/api/v2/org" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "no Route matched with those values"})
+			return
+		}
 		role, ok := f.roleOf(r.Header.Get("Authorization"))
 		if !ok {
 			f.unauthorized++

@@ -192,7 +192,7 @@ func (r *memberResource) Read(ctx context.Context, req resource.ReadRequest, res
 	if err != nil {
 		anc := loadAncestors(ctx, req.Private)
 		cs := []container{groupContainer(anc.GroupID), orgContainer(anc.OrgID)}
-		if r.readGone(ctx, err, "Member", state.ID.ValueString(), cs, resp) {
+		if r.readGone(ctx, err, "Member", state.ID.ValueString(), getMember(api, state.NetworkID.ValueString(), state.DeviceID.ValueString()), cs, resp) {
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read member", err.Error())
@@ -233,15 +233,20 @@ func (r *memberResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	res, err := api.RemoveNetworkMembersWithResponse(ctx, networkID, []centralv2.DeleteMembersRequest{
 		{DeviceId: deviceID},
 	})
-	get := func(ctx context.Context) error {
+	anc := loadAncestors(ctx, req.Private)
+	cs := []container{groupContainer(anc.GroupID), orgContainer(anc.OrgID)}
+	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), getMember(api, networkID, deviceID), cs); err != nil {
+		addDeleteError(&resp.Diagnostics, "Unable to delete member", "Member", state.ID.ValueString(), err)
+	}
+}
+
+// getMember returns a function that reads the member again. Gone detection
+// uses it.
+func getMember(api *centralv2.ClientWithResponses, networkID, deviceID string) func(context.Context) error {
+	return func(ctx context.Context) error {
 		res, err := api.GetNetworkMemberWithResponse(ctx, networkID, deviceID)
 		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 		return err
-	}
-	anc := loadAncestors(ctx, req.Private)
-	cs := []container{groupContainer(anc.GroupID), orgContainer(anc.OrgID)}
-	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), get, cs); err != nil {
-		addDeleteError(&resp.Diagnostics, "Unable to delete member", "Member", state.ID.ValueString(), err)
 	}
 }
 

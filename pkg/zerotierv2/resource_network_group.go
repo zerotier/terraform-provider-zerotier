@@ -115,7 +115,7 @@ func (r *networkGroupResource) Read(ctx context.Context, req resource.ReadReques
 	res, err := api.GetNetworkGroupWithResponse(ctx, state.ID.ValueString())
 	group, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 	if err != nil {
-		if r.readGone(ctx, err, "Network group", state.ID.ValueString(), []container{orgContainer(state.OrgID.ValueString())}, resp) {
+		if r.readGone(ctx, err, "Network group", state.ID.ValueString(), getGroup(api, state.ID.ValueString()), []container{orgContainer(state.OrgID.ValueString())}, resp) {
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read network group", err.Error())
@@ -157,13 +157,8 @@ func (r *networkGroupResource) Delete(ctx context.Context, req resource.DeleteRe
 
 	id := state.ID.ValueString()
 	res, err := api.DeleteNetworkGroupWithResponse(ctx, id)
-	get := func(ctx context.Context) error {
-		res, err := api.GetNetworkGroupWithResponse(ctx, id)
-		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
-		return err
-	}
 	cs := []container{orgContainer(state.OrgID.ValueString())}
-	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), get, cs); err != nil {
+	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), getGroup(api, id), cs); err != nil {
 		addDeleteError(&resp.Diagnostics, "Unable to delete network group", "Network group", id, err)
 	}
 }
@@ -173,6 +168,16 @@ func (r *networkGroupResource) ImportState(ctx context.Context, req resource.Imp
 		return
 	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+// getGroup returns a function that reads the group again. Gone detection
+// uses it.
+func getGroup(api *centralv2.ClientWithResponses, id string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		res, err := api.GetNetworkGroupWithResponse(ctx, id)
+		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		return err
+	}
 }
 
 func networkGroupToModel(g *centralv2.NetworkGroup) networkGroupModel {

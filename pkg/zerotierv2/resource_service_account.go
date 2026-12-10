@@ -133,7 +133,7 @@ func (r *serviceAccountResource) Read(ctx context.Context, req resource.ReadRequ
 	if err != nil {
 		// Parse the org from the ID: after an import, org_id is not in state yet.
 		cs := []container{accountsContainer(orgFromServiceAccountID(state.ID.ValueString()))}
-		if r.readGone(ctx, err, "Service account", state.ID.ValueString(), cs, resp) {
+		if r.readGone(ctx, err, "Service account", state.ID.ValueString(), getServiceAccount(api, state.ID.ValueString()), cs, resp) {
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read service account", err.Error())
@@ -175,13 +175,8 @@ func (r *serviceAccountResource) Delete(ctx context.Context, req resource.Delete
 
 	id := state.ID.ValueString()
 	res, err := api.DeleteServiceAccountWithResponse(ctx, id)
-	get := func(ctx context.Context) error {
-		res, err := api.GetServiceAccountWithResponse(ctx, id)
-		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
-		return err
-	}
 	cs := []container{accountsContainer(orgFromServiceAccountID(id))}
-	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), get, cs); err != nil {
+	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), getServiceAccount(api, id), cs); err != nil {
 		addDeleteError(&resp.Diagnostics, "Unable to delete service account", "Service account", id, err)
 	}
 }
@@ -191,6 +186,16 @@ func (r *serviceAccountResource) ImportState(ctx context.Context, req resource.I
 		return
 	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+// getServiceAccount returns a function that reads the service account
+// again. Gone detection uses it.
+func getServiceAccount(api *centralv2.ClientWithResponses, id string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		res, err := api.GetServiceAccountWithResponse(ctx, id)
+		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		return err
+	}
 }
 
 func serviceAccountToModel(sa *centralv2.ServiceAccountResponse) serviceAccountModel {

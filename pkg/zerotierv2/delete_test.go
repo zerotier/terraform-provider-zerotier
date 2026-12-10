@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -306,16 +307,17 @@ func TestDeleteGone(t *testing.T) {
 		return newAPIError(&http.Response{StatusCode: status}, []byte(body))
 	}
 	forbiddenErr := apiErr(http.StatusForbidden, `{"message":"403 Forbidden"}`)
+	notFoundErr := apiErr(http.StatusNotFound, `{"message":"no Route matched with those values"}`)
 	unknownMember := apiErr(http.StatusBadRequest, `{"code":4101,"message":"unknown network member"}`)
 	serverErr := apiErr(http.StatusInternalServerError, `{"message":"500 Internal error"}`)
+	found := error(nil)
 
 	tests := []struct {
 		name      string
 		key       fakeRole
 		permFail  bool
 		deleteErr error
-		getErr    error
-		wantGet   bool
+		gets      []error // the answer to each GET, in order; nil means "found"
 		wantProbe bool
 		want      string // "" for nil, else a part of the error
 		wantSure  bool   // false when the error is "not sure"
@@ -324,25 +326,49 @@ func TestDeleteGone(t *testing.T) {
 		{name: "delete says gone", key: roleAdmin, deleteErr: unknownMember},
 		{name: "delete fails", key: roleAdmin, deleteErr: serverErr, want: "500", wantSure: true},
 		{
-			name: "403 and the object is still there", key: roleAdmin, deleteErr: forbiddenErr, getErr: nil,
-			wantGet: true, want: "the API key cannot delete this object (403)", wantSure: true,
+			name: "403 and the object is still there", key: roleAdmin, deleteErr: forbiddenErr, gets: []error{found},
+			want: "the API key cannot delete this object (403)", wantSure: true,
 		},
-		{name: "403 and the get says gone", key: roleAdmin, deleteErr: forbiddenErr, getErr: unknownMember, wantGet: true},
+		{name: "403 and the get says gone", key: roleAdmin, deleteErr: forbiddenErr, gets: []error{unknownMember}},
 		{
-			name: "403 twice and the key can create in the parent", key: roleAdmin, deleteErr: forbiddenErr, getErr: forbiddenErr,
-			wantGet: true, wantProbe: true,
-		},
-		{
-			name: "403 twice and the key cannot create in the parent", key: roleNone, deleteErr: forbiddenErr, getErr: forbiddenErr,
-			wantGet: true, wantProbe: true, want: notSureDetail,
+			name: "403 twice and the key can create in the parent", key: roleAdmin, deleteErr: forbiddenErr,
+			gets: []error{forbiddenErr, forbiddenErr}, wantProbe: true,
 		},
 		{
-			name: "403 twice and the check fails", key: roleAdmin, permFail: true, deleteErr: forbiddenErr, getErr: forbiddenErr,
-			wantGet: true, wantProbe: true, want: "500 after retries",
+			name: "403 twice, the key can create, and the second get says gone", key: roleAdmin, deleteErr: forbiddenErr,
+			gets: []error{forbiddenErr, unknownMember}, wantProbe: true,
 		},
 		{
-			name: "403 and the get fails", key: roleAdmin, deleteErr: forbiddenErr, getErr: serverErr,
-			wantGet: true, want: "500", wantSure: true,
+			name: "403 twice, the key can create, and the second get finds the object", key: roleAdmin, deleteErr: forbiddenErr,
+			gets: []error{forbiddenErr, found}, wantProbe: true, want: "the API key cannot delete this object (403)", wantSure: true,
+		},
+		{
+			name: "403 twice, the key can create, and the second get fails", key: roleAdmin, deleteErr: forbiddenErr,
+			gets: []error{forbiddenErr, serverErr}, wantProbe: true, want: "500", wantSure: true,
+		},
+		{
+			name: "403 twice and the key cannot create in the parent", key: roleNone, deleteErr: forbiddenErr,
+			gets: []error{forbiddenErr}, wantProbe: true, want: notSureDetail,
+		},
+		{
+			name: "403 twice and the check fails", key: roleAdmin, permFail: true, deleteErr: forbiddenErr,
+			gets: []error{forbiddenErr}, wantProbe: true, want: "500 after retries",
+		},
+		{
+			name: "403 and the get fails", key: roleAdmin, deleteErr: forbiddenErr, gets: []error{serverErr},
+			want: "500", wantSure: true,
+		},
+		{
+			name: "JSON 404 and the object is still there", key: roleAdmin, deleteErr: notFoundErr, gets: []error{found},
+			want: "the API key cannot delete this object (404)", wantSure: true,
+		},
+		{
+			name: "JSON 404 twice and the key can create in the parent", key: roleAdmin, deleteErr: notFoundErr,
+			gets: []error{notFoundErr, notFoundErr}, wantProbe: true,
+		},
+		{
+			name: "JSON 404 twice and the key cannot create in the parent", key: roleNone, deleteErr: notFoundErr,
+			gets: []error{notFoundErr}, wantProbe: true, want: notSureDetail,
 		},
 	}
 
@@ -359,13 +385,20 @@ func TestDeleteGone(t *testing.T) {
 			}
 			r := &baseResource{client: client}
 			var gets int
-			get := func(context.Context) error { gets++; return tc.getErr }
+			get := func(context.Context) error {
+				gets++
+				if gets > len(tc.gets) {
+					t.Errorf("get ran %d times, want at most %d", gets, len(tc.gets))
+					return nil
+				}
+				return tc.gets[gets-1]
+			}
 			mark := f.mark()
 
 			err = r.deleteGone(context.Background(), tc.deleteErr, get, []container{groupContainer(g)})
 
-			if (gets > 0) != tc.wantGet || gets > 1 {
-				t.Errorf("get ran %d times, want it to run: %v", gets, tc.wantGet)
+			if gets != len(tc.gets) {
+				t.Errorf("get ran %d times, want %d", gets, len(tc.gets))
 			}
 			if probed := f.countSince(mark, "POST "+checkPermissionsPath) > 0; probed != tc.wantProbe {
 				t.Errorf("probe sent = %v, want %v", probed, tc.wantProbe)
@@ -384,5 +417,69 @@ func TestDeleteGone(t *testing.T) {
 				t.Errorf("sure = %v, want %v", sure, tc.wantSure)
 			}
 		})
+	}
+}
+
+// A gateway in front of Central can answer a JSON 404 to a DELETE of a live
+// object. The provider cannot prove that the objects are gone, so the
+// destroy fails and they stay in Central and in the state.
+func TestGateway404DestroyFails(t *testing.T) {
+	f := newFakeCentral(t)
+	objects := goneGroup + goneNetwork("prod") + goneMember + goneAccountAndKey
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV5ProviderFactories: providerFactories,
+		AdditionalCLIOptions:     &resource.AdditionalCLIOptions{Plan: resource.PlanOptions{NoRefresh: true}},
+		Steps: []resource.TestStep{
+			{Config: goneProvider(f, testAPIKey) + objects},
+			{
+				PreConfig:   func() { f.lock(func() { f.gateway404 = true }) },
+				Config:      goneProvider(f, testAPIKey) + objects,
+				Destroy:     true,
+				ExpectError: unableToConfirm,
+			},
+			{
+				PreConfig: func() {
+					f.lock(func() { f.gateway404 = false })
+					if err := f.expectCounts(1, 1, 1, 1, 1)(nil); err != nil {
+						t.Errorf("after the failed destroy: %v", err)
+					}
+				},
+				Config:  goneProvider(f, testAPIKey) + objects,
+				Destroy: true,
+			},
+		},
+	})
+	f.expectNone(t)
+}
+
+// The key gets its role between the GET after the DELETE and the permission
+// check. The check says "allowed", but a second GET finds the object. The
+// Delete fails and the object stays.
+func TestAccessGrantedDuringDeleteCheck(t *testing.T) {
+	f := newFakeCentral(t)
+	f.addKey("late", roleNone)
+	g := f.mustCreate(t, "/api/v2/org/"+testOrgID+"/network-group", map[string]string{"name": "lab"})
+	var armed atomic.Bool
+	armed.Store(true)
+	grantDuringCheck(f, "late", &armed)
+	client, err := newClient(f.srv.URL, "late", "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &networkGroupResource{baseResource{client: client}}
+	mark := f.mark()
+
+	resp := deleteDirect(r, stateFor(t, r, map[string]string{"id": g, "org_id": testOrgID, "name": "lab"}))
+
+	if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Summary() != "Unable to delete network group" ||
+		!strings.Contains(resp.Diagnostics[0].Detail(), "cannot delete") {
+		t.Errorf("diagnostics = %v, want one error that says the key cannot delete", resp.Diagnostics)
+	}
+	if n := f.countSince(mark, "GET /api/v2/network-group/"+g); n != 2 {
+		t.Errorf("read the group %d times, want 2", n)
+	}
+	if err := f.expectCounts(1, 0, 0, 0, 0)(nil); err != nil {
+		t.Error(err)
 	}
 }
