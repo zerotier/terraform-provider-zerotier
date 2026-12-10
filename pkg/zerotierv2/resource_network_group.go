@@ -77,7 +77,7 @@ func (r *networkGroupResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	res, err := api.CreateNetworkGroupWithResponse(ctx, plan.OrgID.ValueString(), centralv2.CreateNetworkGroupRequest{
+	res, err := api.CreateNetworkGroupWithResponse(noRetry(ctx), plan.OrgID.ValueString(), centralv2.CreateNetworkGroupRequest{
 		Name:        plan.Name.ValueString(),
 		Description: ptr(plan.Description.ValueString()),
 	})

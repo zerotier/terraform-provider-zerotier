@@ -265,7 +265,7 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	// A create request takes either no config or every config field, and the
 	// subnet and pool are optional here. So create with Central's defaults,
 	// then apply the configured fields as an update.
-	created, err := api.CreateNetworkWithResponse(ctx, plan.NetworkGroupID.ValueString(), centralv2.CreateNetworkRequest{
+	created, err := api.CreateNetworkWithResponse(noRetry(ctx), plan.NetworkGroupID.ValueString(), centralv2.CreateNetworkRequest{
 		Name:        plan.Name.ValueString(),
 		Description: ptr(plan.Description.ValueString()),
 	})

@@ -100,7 +100,7 @@ func (r *apiKeyResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	res, err := api.CreateApiKeyWithResponse(ctx, plan.ServiceAccountID.ValueString(), centralv2.CreateApiKeyRequest{
+	res, err := api.CreateApiKeyWithResponse(noRetry(ctx), plan.ServiceAccountID.ValueString(), centralv2.CreateApiKeyRequest{
 		Description: ptr(plan.Description.ValueString()),
 		Expires:     expires,
 	})

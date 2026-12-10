@@ -100,7 +100,7 @@ func (r *serviceAccountResource) Create(ctx context.Context, req resource.Create
 	}
 
 	orgID := plan.OrgID.ValueString()
-	res, err := api.CreateServiceAccountWithResponse(ctx, orgID, centralv2.CreateServiceAccountRequest{
+	res, err := api.CreateServiceAccountWithResponse(noRetry(ctx), orgID, centralv2.CreateServiceAccountRequest{
 		Id:          plan.Slug.ValueString() + "@org-" + orgID + ".ztsa",
 		Name:        plan.Name.ValueString(),
 		Description: ptr(plan.Description.ValueString()),

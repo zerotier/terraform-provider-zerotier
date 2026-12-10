@@ -187,6 +187,7 @@ func newFakeCentral(t *testing.T) *fakeCentral {
 		keys:     map[string]*fakeKey{},
 
 		publicNetworks: true,
+		errorWindow:    150 * time.Millisecond,
 
 		roles:    map[string]fakeRole{testAPIKey: roleAdmin},
 		deleted:  map[string]time.Time{},

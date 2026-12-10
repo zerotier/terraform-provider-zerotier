@@ -6,7 +6,6 @@ package zerotierv2
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -121,21 +120,4 @@ func stringOrEnv(v types.String, env, def string) string {
 		return e
 	}
 	return def
-}
-
-// newClient builds a Central V2 client that authenticates with a service
-// account API key. httpClient may be nil to use http.DefaultClient.
-func newClient(url, apiKey, userAgent string, httpClient *http.Client) (*centralv2.ClientWithResponses, error) {
-	opts := []centralv2.ClientOption{
-		centralv2.WithRequestEditorFn(func(_ context.Context, req *http.Request) error {
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-			req.Header.Set("User-Agent", userAgent)
-			return nil
-		}),
-	}
-	if httpClient != nil {
-		opts = append(opts, centralv2.WithHTTPClient(httpClient))
-	}
-
-	return centralv2.NewClientWithResponses(url, opts...)
 }
