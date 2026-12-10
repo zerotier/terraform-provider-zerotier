@@ -77,17 +77,25 @@ func (r *networkGroupResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	res, err := api.CreateNetworkGroupWithResponse(noRetry(ctx), plan.OrgID.ValueString(), centralv2.CreateNetworkGroupRequest{
-		Name:        plan.Name.ValueString(),
-		Description: ptr(plan.Description.ValueString()),
-	})
-	group, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+	group, err := r.create(ctx, api, plan)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create network group", err.Error())
 		return
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, networkGroupToModel(group))...)
+}
+
+// create sends the create request. The request keeps going when ctx is
+// cancelled, so that Terraform can save the ID (see createContext).
+func (r *networkGroupResource) create(ctx context.Context, api *centralv2.ClientWithResponses, plan networkGroupModel) (*centralv2.NetworkGroup, error) {
+	ctx, cancel := createContext(ctx)
+	defer cancel()
+	res, err := api.CreateNetworkGroupWithResponse(ctx, plan.OrgID.ValueString(), centralv2.CreateNetworkGroupRequest{
+		Name:        plan.Name.ValueString(),
+		Description: ptr(plan.Description.ValueString()),
+	})
+	return check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 }
 
 func (r *networkGroupResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {

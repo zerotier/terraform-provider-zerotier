@@ -99,19 +99,27 @@ func (r *serviceAccountResource) Create(ctx context.Context, req resource.Create
 		return
 	}
 
-	orgID := plan.OrgID.ValueString()
-	res, err := api.CreateServiceAccountWithResponse(noRetry(ctx), orgID, centralv2.CreateServiceAccountRequest{
-		Id:          plan.Slug.ValueString() + "@org-" + orgID + ".ztsa",
-		Name:        plan.Name.ValueString(),
-		Description: ptr(plan.Description.ValueString()),
-	})
-	sa, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+	sa, err := r.create(ctx, api, plan)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create service account", err.Error())
 		return
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, serviceAccountToModel(sa))...)
+}
+
+// create sends the create request. The request keeps going when ctx is
+// cancelled, so that Terraform can save the ID (see createContext).
+func (r *serviceAccountResource) create(ctx context.Context, api *centralv2.ClientWithResponses, plan serviceAccountModel) (*centralv2.ServiceAccountResponse, error) {
+	ctx, cancel := createContext(ctx)
+	defer cancel()
+	orgID := plan.OrgID.ValueString()
+	res, err := api.CreateServiceAccountWithResponse(ctx, orgID, centralv2.CreateServiceAccountRequest{
+		Id:          plan.Slug.ValueString() + "@org-" + orgID + ".ztsa",
+		Name:        plan.Name.ValueString(),
+		Description: ptr(plan.Description.ValueString()),
+	})
+	return check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 }
 
 func (r *serviceAccountResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {

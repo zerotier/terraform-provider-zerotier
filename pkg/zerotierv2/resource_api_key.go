@@ -95,17 +95,13 @@ func (r *apiKeyResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	expires, err := time.Parse(time.RFC3339, plan.Expires.ValueString())
-	if err != nil {
+	// Check the date here so that the error names the attribute.
+	if _, err := time.Parse(time.RFC3339, plan.Expires.ValueString()); err != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("expires"), "Invalid expires", err.Error())
 		return
 	}
 
-	res, err := api.CreateApiKeyWithResponse(noRetry(ctx), plan.ServiceAccountID.ValueString(), centralv2.CreateApiKeyRequest{
-		Description: ptr(plan.Description.ValueString()),
-		Expires:     expires,
-	})
-	key, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+	key, err := r.create(ctx, api, plan)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create API key", err.Error())
 		return
@@ -119,6 +115,22 @@ func (r *apiKeyResource) Create(ctx context.Context, req resource.CreateRequest,
 		Key:              types.StringValue(key.Key),
 		CreationTime:     timeString(key.CreationTime),
 	})...)
+}
+
+// create sends the create request. The request keeps going when ctx is
+// cancelled, so that Terraform can save the ID (see createContext).
+func (r *apiKeyResource) create(ctx context.Context, api *centralv2.ClientWithResponses, plan apiKeyModel) (*centralv2.NewApiKeyResponse, error) {
+	expires, err := time.Parse(time.RFC3339, plan.Expires.ValueString())
+	if err != nil {
+		return nil, fmt.Errorf("invalid expires: %w", err)
+	}
+	ctx, cancel := createContext(ctx)
+	defer cancel()
+	res, err := api.CreateApiKeyWithResponse(ctx, plan.ServiceAccountID.ValueString(), centralv2.CreateApiKeyRequest{
+		Description: ptr(plan.Description.ValueString()),
+		Expires:     expires,
+	})
+	return check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 }
 
 func (r *apiKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {

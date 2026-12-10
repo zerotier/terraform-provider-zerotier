@@ -265,11 +265,7 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	// A create request takes either no config or every config field, and the
 	// subnet and pool are optional here. So create with Central's defaults,
 	// then apply the configured fields as an update.
-	created, err := api.CreateNetworkWithResponse(noRetry(ctx), plan.NetworkGroupID.ValueString(), centralv2.CreateNetworkRequest{
-		Name:        plan.Name.ValueString(),
-		Description: ptr(plan.Description.ValueString()),
-	})
-	network, err := check(err, deref(created).JSON200, deref(created).HTTPResponse, deref(created).Body)
+	network, err := r.create(ctx, api, plan)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create network", err.Error())
 		return
@@ -291,6 +287,18 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, networkToModel(network))...)
+}
+
+// create sends the create request. The request keeps going when ctx is
+// cancelled, so that Terraform can save the ID (see createContext).
+func (r *networkResource) create(ctx context.Context, api *centralv2.ClientWithResponses, plan networkModel) (*centralv2.NetworkResponse, error) {
+	ctx, cancel := createContext(ctx)
+	defer cancel()
+	created, err := api.CreateNetworkWithResponse(ctx, plan.NetworkGroupID.ValueString(), centralv2.CreateNetworkRequest{
+		Name:        plan.Name.ValueString(),
+		Description: ptr(plan.Description.ValueString()),
+	})
+	return check(err, deref(created).JSON200, deref(created).HTTPResponse, deref(created).Body)
 }
 
 func (r *networkResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
