@@ -2,14 +2,17 @@ package zerotierv2
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const testAPIKey = "test-key"
@@ -40,7 +43,50 @@ type fakeCentral struct {
 	// publicNetworks is the org's entitlement to make a network public
 	// (private = false). Central answers 402 without it.
 	publicNetworks bool
+
+	// Switches that model production behavior. The defaults match a calm,
+	// healthy server. A test turns one on to reproduce a production fault.
+	//
+	// errorWindow: a GET or DELETE of an object deleted less than this long
+	// ago returns 500, if a GET read the object before the delete.
+	errorWindow time.Duration
+	// statusRace: a status call that overlaps with another member write on
+	// the same network returns 200 with the old status.
+	statusRace bool
+	// stuckStatus: every status call returns 200 with the old status.
+	stuckStatus bool
+	// failStatus: if set, every status call returns this HTTP status.
+	failStatus int
+	// failCreates: the next N non-idempotent creates store the object and
+	// then return 500.
+	failCreates int
+	// permCheckFail: check-permissions returns 500.
+	permCheckFail bool
+
+	// Records for tests. Read them inside f.lock.
+	requests     []string // "METHOD path" for each request
+	unauthorized int      // requests answered with 401
+	// onRequest runs when a request arrives, before the handler and before
+	// the fake takes its lock.
+	onRequest func(method, path string)
+
+	roles    map[string]fakeRole  // API key secret -> role
+	deleted  map[string]time.Time // object ID -> delete time
+	wasRead  map[string]bool      // object ID -> a GET read it
+	inflight map[string]int       // network ID -> member writes in progress
+	writeSeq map[string]int       // network ID -> member writes started
 }
+
+// fakeRole is what an API key may do.
+type fakeRole int
+
+const (
+	roleAdmin fakeRole = iota
+	roleReadOnly
+	roleNone
+)
+
+type roleCtxKey struct{}
 
 type fakeGroup struct {
 	ID          string `json:"id"`
@@ -125,6 +171,10 @@ type fakeKey struct {
 	Key              string `json:"key,omitempty"`
 }
 
+// keyTimeLayout is how Central writes an API key expiry: UTC, up to six
+// fraction digits, no trailing zeros.
+const keyTimeLayout = "2006-01-02T15:04:05.999999Z"
+
 const fakeTime = "2026-11-03T12:00:00Z"
 
 func newFakeCentral(t *testing.T) *fakeCentral {
@@ -137,9 +187,18 @@ func newFakeCentral(t *testing.T) *fakeCentral {
 		keys:     map[string]*fakeKey{},
 
 		publicNetworks: true,
+
+		roles:    map[string]fakeRole{testAPIKey: roleAdmin},
+		deleted:  map[string]time.Time{},
+		wasRead:  map[string]bool{},
+		inflight: map[string]int{},
+		writeSeq: map[string]int{},
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v2/org", f.listOrgs)
+	mux.HandleFunc("GET /api/v2/network", f.listNetworks)
+	mux.HandleFunc("POST /api/v2/user/check-permissions", f.checkPermissions)
 	mux.HandleFunc("POST /api/v2/org/{org}/network-group", f.createGroup)
 	mux.HandleFunc("GET /api/v2/network-group/{id}", f.getGroup)
 	mux.HandleFunc("POST /api/v2/network-group/{id}", f.updateGroup)
@@ -163,28 +222,180 @@ func newFakeCentral(t *testing.T) *fakeCentral {
 	mux.HandleFunc("GET /api/v2/org/{org}/subscription", f.getSubscription)
 
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cb := f.onRequest; cb != nil {
+			cb(r.Method, r.URL.Path)
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.requests = append(f.requests, r.Method+" "+r.URL.Path)
 
-		switch auth := r.Header.Get("Authorization"); {
-		case auth == "Bearer "+testAPIKey:
-			mux.ServeHTTP(w, r)
-		case f.issuedKey(strings.TrimPrefix(auth, "Bearer ")):
-			// Keys created through the API belong to service accounts with
-			// no roles: authenticated, but allowed nothing.
-			forbidden(w)
-		default:
+		role, ok := f.roleOf(r.Header.Get("Authorization"))
+		if !ok {
+			f.unauthorized++
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"message": "invalid or revoked api key"})
+			return
 		}
+		if !roleAllows(role, r) {
+			forbidden(w)
+			return
+		}
+		mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), roleCtxKey{}, role)))
 	}))
 	t.Cleanup(f.srv.Close)
 
 	return f
 }
 
+// addKey registers an API key secret with a role.
+func (f *fakeCentral) addKey(secret string, role fakeRole) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.roles[secret] = role
+}
+
+// roleOf finds the role of the key in an Authorization header. Keys made
+// through the API belong to service accounts with no roles.
+func (f *fakeCentral) roleOf(auth string) (fakeRole, bool) {
+	secret, found := strings.CutPrefix(auth, "Bearer ")
+	if !found {
+		return 0, false
+	}
+	if role, ok := f.roles[secret]; ok {
+		return role, true
+	}
+	if f.issuedKey(secret) {
+		return roleNone, true
+	}
+	return 0, false
+}
+
 func (f *fakeCentral) issuedKey(secret string) bool {
 	_, ok := f.keys[strings.TrimPrefix(secret, "secret-")]
 	return ok && strings.HasPrefix(secret, "secret-")
+}
+
+const checkPermissionsPath = "/api/v2/user/check-permissions"
+
+// roleAllows applies the role before the router runs. A key with no role
+// may only list (the lists are empty) and check its permissions. A read-only
+// key may not write.
+func roleAllows(role fakeRole, r *http.Request) bool {
+	if r.URL.Path == checkPermissionsPath {
+		return true
+	}
+	switch role {
+	case roleNone:
+		return r.Method == http.MethodGet && (r.URL.Path == "/api/v2/org" || r.URL.Path == "/api/v2/network")
+	case roleReadOnly:
+		return r.Method != http.MethodPost && r.Method != http.MethodDelete
+	}
+	return true
+}
+
+func roleFrom(r *http.Request) fakeRole {
+	role, _ := r.Context().Value(roleCtxKey{}).(fakeRole)
+	return role
+}
+
+func (f *fakeCentral) listOrgs(w http.ResponseWriter, r *http.Request) {
+	items := []map[string]string{}
+	if roleFrom(r) != roleNone {
+		items = append(items, map[string]string{"id": testOrgID, "name": "test"})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (f *fakeCentral) listNetworks(w http.ResponseWriter, r *http.Request) {
+	items := []*fakeNetwork{}
+	if roleFrom(r) != roleNone {
+		for _, n := range f.networks {
+			items = append(items, n)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// permissionNames lists, for each resource type, the permission names that
+// Central accepts. Any other name makes the whole call fail with 500.
+var permissionNames = map[string][]string{
+	"org":           {"createNetworkGroup", "listNetworkGroups", "createServiceAccount", "listServiceAccounts"},
+	"network_group": {"createNetwork", "listNetworks"},
+}
+
+func (f *fakeCentral) checkPermissions(w http.ResponseWriter, r *http.Request) {
+	var req []struct {
+		ResourceID   string `json:"resourceId"`
+		ResourceType string `json:"resourceType"`
+		Permission   string `json:"permission"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if f.permCheckFail {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "500 Internal error"})
+		return
+	}
+	role := roleFrom(r)
+	out := make([]map[string]any, 0, len(req))
+	for _, c := range req {
+		if !slices.Contains(permissionNames[c.ResourceType], c.Permission) {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "500 Internal error"})
+			return
+		}
+		exists := c.ResourceType == "org" && c.ResourceID == testOrgID
+		if c.ResourceType == "network_group" {
+			_, exists = f.groups[c.ResourceID]
+		}
+		allowed := exists && role != roleNone && !(role == roleReadOnly && strings.HasPrefix(c.Permission, "create"))
+		out = append(out, map[string]any{
+			"resourceId": c.ResourceID, "resourceType": c.ResourceType, "permission": c.Permission, "allowed": allowed,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// missing answers a request for an object that does not exist. Production
+// returns 403 for that. For a short time after a delete, it returns 500
+// instead if a GET read the object before the delete.
+func (f *fakeCentral) missing(w http.ResponseWriter, id string) {
+	if at, ok := f.deleted[id]; ok && f.wasRead[id] && time.Since(at) < f.errorWindow {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "500 Internal error"})
+		return
+	}
+	forbidden(w)
+}
+
+// markDeleted records the delete time of an object for the error window.
+func (f *fakeCentral) markDeleted(id string) {
+	f.deleted[id] = time.Now()
+}
+
+// failCreate returns true after it answers 500 for a create that Central
+// completed. The caller stores the object first.
+func (f *fakeCentral) failCreate(w http.ResponseWriter) bool {
+	if f.failCreates <= 0 {
+		return false
+	}
+	f.failCreates--
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "500 Internal error"})
+	return true
+}
+
+// memberWrite marks a member write on a network. When statusRace is on, it
+// releases the lock for a short time so other writes can overlap. It says
+// whether another write on the same network overlapped this one.
+func (f *fakeCentral) memberWrite(netID string) bool {
+	if !f.statusRace {
+		return false
+	}
+	f.writeSeq[netID]++
+	seq := f.writeSeq[netID]
+	f.inflight[netID]++
+	f.mu.Unlock()
+	time.Sleep(5 * time.Millisecond)
+	f.mu.Lock()
+	f.inflight[netID]--
+	return f.writeSeq[netID] != seq || f.inflight[netID] > 0
 }
 
 func (f *fakeCentral) id(n int) string {
@@ -227,22 +438,26 @@ func (f *fakeCentral) createGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	g := &fakeGroup{ID: f.id(22), Name: req.Name, Description: deref(req.Description), OrgID: r.PathValue("org")}
 	f.groups[g.ID] = g
+	if f.failCreate(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, g)
 }
 
 func (f *fakeCentral) getGroup(w http.ResponseWriter, r *http.Request) {
 	g, ok := f.groups[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return
 	}
+	f.wasRead[g.ID] = true
 	writeJSON(w, http.StatusOK, g)
 }
 
 func (f *fakeCentral) updateGroup(w http.ResponseWriter, r *http.Request) {
 	g, ok := f.groups[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return
 	}
 	var req struct {
@@ -264,14 +479,16 @@ func (f *fakeCentral) updateGroup(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCentral) deleteGroup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, ok := f.groups[id]; !ok {
-		forbidden(w)
+		f.missing(w, id)
 		return
 	}
 	delete(f.groups, id)
+	f.markDeleted(id)
 	for nid, n := range f.networks {
 		if n.NetworkGroupID == id {
 			delete(f.networks, nid)
 			delete(f.members, nid)
+			f.markDeleted(nid)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"message": "network group deleted"})
@@ -280,7 +497,7 @@ func (f *fakeCentral) deleteGroup(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCentral) createNetwork(w http.ResponseWriter, r *http.Request) {
 	groupID := r.PathValue("id")
 	if _, ok := f.groups[groupID]; !ok {
-		forbidden(w)
+		f.missing(w, groupID)
 		return
 	}
 	var req struct {
@@ -316,22 +533,26 @@ func (f *fakeCentral) createNetwork(w http.ResponseWriter, r *http.Request) {
 	}
 	f.networks[n.ID] = n
 	f.members[n.ID] = map[string]*fakeMember{}
+	if f.failCreate(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, n)
 }
 
 func (f *fakeCentral) getNetwork(w http.ResponseWriter, r *http.Request) {
 	n, ok := f.networks[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return
 	}
+	f.wasRead[n.ID] = true
 	writeJSON(w, http.StatusOK, n)
 }
 
 func (f *fakeCentral) updateNetwork(w http.ResponseWriter, r *http.Request) {
 	n, ok := f.networks[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return
 	}
 	body, _ := readAll(r)
@@ -394,18 +615,19 @@ func (f *fakeCentral) updateNetwork(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCentral) deleteNetwork(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, ok := f.networks[id]; !ok {
-		forbidden(w)
+		f.missing(w, id)
 		return
 	}
 	delete(f.networks, id)
 	delete(f.members, id)
+	f.markDeleted(id)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "network deleted"})
 }
 
 func (f *fakeCentral) member(w http.ResponseWriter, r *http.Request) (*fakeNetwork, *fakeMember, bool) {
 	n, ok := f.networks[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return nil, nil, false
 	}
 	return n, f.members[n.ID][r.PathValue("dev")], true
@@ -424,6 +646,7 @@ func (f *fakeCentral) getMember(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeCentral) upsertMember(w http.ResponseWriter, r *http.Request) {
+	f.memberWrite(r.PathValue("id"))
 	n, m, ok := f.member(w, r)
 	if !ok {
 		return
@@ -477,12 +700,21 @@ func (f *fakeCentral) autoAssign(n *fakeNetwork, m *fakeMember) {
 }
 
 func (f *fakeCentral) memberStatus(w http.ResponseWriter, r *http.Request) {
+	overlapped := f.memberWrite(r.PathValue("id"))
+	if f.failStatus != 0 {
+		writeJSON(w, f.failStatus, map[string]string{"message": http.StatusText(f.failStatus)})
+		return
+	}
 	n, m, ok := f.member(w, r)
 	if !ok {
 		return
 	}
 	if m == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"code": 4101, "message": "unknown network member"})
+		return
+	}
+	if f.stuckStatus || overlapped {
+		writeJSON(w, http.StatusOK, m)
 		return
 	}
 	switch r.PathValue("action") {
@@ -503,7 +735,7 @@ func (f *fakeCentral) memberStatus(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCentral) deleteMembers(w http.ResponseWriter, r *http.Request) {
 	n, ok := f.networks[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return
 	}
 	var req []struct {
@@ -528,20 +760,31 @@ func (f *fakeCentral) createAccount(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	if !strings.HasSuffix(req.ID, "@org-"+org+".ztsa") {
-		badRequest(w, "id must be <slug>@org-"+org+".ztsa")
+	suffix := "@org-" + org + ".ztsa"
+	slug, found := strings.CutSuffix(req.ID, suffix)
+	if !found {
+		badRequest(w, "id must be <slug>"+suffix)
 		return
 	}
-	a := &fakeAccount{ID: req.ID, Name: req.Name, Description: deref(req.Description), OrgID: org,
+	if n := utf8.RuneCountInString(slug); n < 2 || n > 32 {
+		badRequest(w, "slug must have 2 to 32 characters")
+		return
+	}
+	// Central stores the slug in lower case.
+	id := strings.ToLower(slug) + suffix
+	a := &fakeAccount{ID: id, Name: req.Name, Description: deref(req.Description), OrgID: org,
 		APIKeys: []any{}, CreationTime: fakeTime, LastModified: fakeTime}
 	f.accounts[a.ID] = a
+	if f.failCreate(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, a)
 }
 
 func (f *fakeCentral) getAccount(w http.ResponseWriter, r *http.Request) {
 	a, ok := f.accounts[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return
 	}
 	writeJSON(w, http.StatusOK, a)
@@ -550,7 +793,7 @@ func (f *fakeCentral) getAccount(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCentral) updateAccount(w http.ResponseWriter, r *http.Request) {
 	a, ok := f.accounts[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return
 	}
 	var req struct {
@@ -572,13 +815,15 @@ func (f *fakeCentral) updateAccount(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCentral) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, ok := f.accounts[id]; !ok {
-		forbidden(w)
+		f.missing(w, id)
 		return
 	}
 	delete(f.accounts, id)
+	f.markDeleted(id)
 	for kid, k := range f.keys {
 		if k.ServiceAccountID == id {
 			delete(f.keys, kid)
+			f.markDeleted(kid)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"message": "service account deleted"})
@@ -587,7 +832,7 @@ func (f *fakeCentral) deleteAccount(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCentral) createKey(w http.ResponseWriter, r *http.Request) {
 	sa := r.PathValue("id")
 	if _, ok := f.accounts[sa]; !ok {
-		forbidden(w)
+		f.missing(w, sa)
 		return
 	}
 	var req struct {
@@ -603,8 +848,11 @@ func (f *fakeCentral) createKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	k := &fakeKey{ID: f.id(22), ServiceAccountID: sa, Description: deref(req.Description),
-		Expires: exp.UTC().Format(time.RFC3339Nano), CreationTime: fakeTime, LastModified: fakeTime}
+		Expires: exp.UTC().Truncate(time.Microsecond).Format(keyTimeLayout), CreationTime: fakeTime, LastModified: fakeTime}
 	f.keys[k.ID] = k
+	if f.failCreate(w) {
+		return
+	}
 	created := *k
 	created.Key = "secret-" + k.ID
 	writeJSON(w, http.StatusOK, created)
@@ -613,16 +861,17 @@ func (f *fakeCentral) createKey(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCentral) getKey(w http.ResponseWriter, r *http.Request) {
 	k, ok := f.keys[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return
 	}
+	f.wasRead[k.ID] = true
 	writeJSON(w, http.StatusOK, k)
 }
 
 func (f *fakeCentral) updateKey(w http.ResponseWriter, r *http.Request) {
 	k, ok := f.keys[r.PathValue("id")]
 	if !ok {
-		forbidden(w)
+		f.missing(w, r.PathValue("id"))
 		return
 	}
 	var req struct {
@@ -640,10 +889,11 @@ func (f *fakeCentral) updateKey(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCentral) deleteKey(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, ok := f.keys[id]; !ok {
-		forbidden(w)
+		f.missing(w, id)
 		return
 	}
 	delete(f.keys, id)
+	f.markDeleted(id)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "api key deleted"})
 }
 
