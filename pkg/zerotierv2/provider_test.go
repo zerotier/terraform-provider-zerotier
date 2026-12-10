@@ -1,0 +1,202 @@
+package zerotierv2
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+)
+
+func providerBlock(url, key string) string {
+	return fmt.Sprintf(`
+provider "zerotier" {
+  zerotier_central_v2_url     = %q
+  zerotier_central_v2_api_key = %q
+}
+`, url, key)
+}
+
+const startupGroup = `
+resource "zerotier_v2_network_group" "g" {
+  org_id = "` + testOrgID + `"
+  name   = "lab"
+}
+`
+
+// startupCase makes a group with a good config, then applies a bad provider
+// block and expects an error. A last step checks that the state is intact.
+func startupCase(t *testing.T, f *fakeCentral, badProvider, errPattern string) {
+	t.Helper()
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV5ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{Config: providerConfig(f) + startupGroup},
+			{
+				Config:      badProvider + startupGroup,
+				ExpectError: regexp.MustCompile(errPattern),
+			},
+			{
+				Config: providerConfig(f) + startupGroup,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: func(*terraform.State) error {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					if len(f.groups) != 1 {
+						return fmt.Errorf("expected 1 group in the fake, got %d", len(f.groups))
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestWrongURLKeepsState(t *testing.T) {
+	f := newFakeCentral(t)
+	startupCase(t, f, providerBlock(f.srv.URL+"/api/v2", testAPIKey), "Invalid Central V2 URL")
+}
+
+func TestNotCentralKeepsState(t *testing.T) {
+	f := newFakeCentral(t)
+	other := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(other.Close)
+	startupCase(t, f, providerBlock(other.URL, testAPIKey), "Not a Central V2 API")
+}
+
+func TestBadKeyRejected(t *testing.T) {
+	f := newFakeCentral(t)
+	startupCase(t, f, providerBlock(f.srv.URL, "nope"), "Central V2 API key was rejected")
+}
+
+func TestTrailingSlashAccepted(t *testing.T) {
+	f := newFakeCentral(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV5ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{Config: providerBlock(f.srv.URL+"/", testAPIKey) + startupGroup},
+		},
+	})
+}
+
+func TestNoRoleKeyPassesStartup(t *testing.T) {
+	f := newFakeCentral(t)
+	f.addKey("k-none", roleNone)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV5ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{Config: providerBlock(f.srv.URL, "k-none") + `resource "zerotier_identity" "node" {}`},
+		},
+	})
+}
+
+func TestNormalizeURL(t *testing.T) {
+	good := map[string]string{
+		"https://central.zerotier.com":  "https://central.zerotier.com",
+		"https://central.zerotier.com/": "https://central.zerotier.com",
+		"http://localhost:8080/":        "http://localhost:8080",
+	}
+	for in, want := range good {
+		got, err := normalizeURL(in)
+		if err != nil || got != want {
+			t.Errorf("normalizeURL(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"https://x.com/api/v2", "https://x.com/api", "ftp://x.com", "central.zerotier.com", "https://"} {
+		if _, err := normalizeURL(in); err == nil {
+			t.Errorf("normalizeURL(%q) expected an error", in)
+		}
+	}
+}
+
+func TestUnreachableURL(t *testing.T) {
+	setRetryBudget(t, 0)
+	f := newFakeCentral(t)
+	startupCase(t, f, providerBlock("http://127.0.0.1:1", testAPIKey), "Unable to reach Central V2")
+}
+
+func TestOtherStatusFailsStartup(t *testing.T) {
+	f := newFakeCentral(t)
+	teapot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	t.Cleanup(teapot.Close)
+	startupCase(t, f, providerBlock(teapot.URL, testAPIKey), "Central V2 startup check failed")
+}
+
+func TestServerErrorFailsStartup(t *testing.T) {
+	setRetryBudget(t, 0)
+	f := newFakeCentral(t)
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(broken.Close)
+	startupCase(t, f, providerBlock(broken.URL, testAPIKey), "Central V2 startup check failed")
+}
+
+func TestStartupInputsKnown(t *testing.T) {
+	known, unknown := types.StringValue("x"), types.StringUnknown()
+	cases := []struct {
+		url, key types.String
+		want     bool
+	}{
+		{known, known, true},
+		{unknown, known, false},
+		{known, unknown, false},
+		{unknown, unknown, false},
+		{types.StringNull(), known, true},
+	}
+	for i, c := range cases {
+		if got := startupInputsKnown(c.url, c.key); got != c.want {
+			t.Errorf("case %d: got %v, want %v", i, got, c.want)
+		}
+	}
+}
+
+// TestUnknownURLMakesNoRequest runs Configure with an unknown URL and a known
+// key. No request may reach any server, and no client may be built.
+func TestUnknownURLMakesNoRequest(t *testing.T) {
+	f := newFakeCentral(t)
+	t.Setenv("ZEROTIER_CENTRAL_V2_URL", f.srv.URL)
+
+	p := &zerotierProvider{version: "test"}
+	ctx := context.Background()
+	var sch provider.SchemaResponse
+	p.Schema(ctx, provider.SchemaRequest{}, &sch)
+	typ := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	vals := map[string]tftypes.Value{}
+	for name, at := range typ.AttributeTypes {
+		vals[name] = tftypes.NewValue(at, nil)
+	}
+	vals["zerotier_central_v2_url"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	vals["zerotier_central_v2_api_key"] = tftypes.NewValue(tftypes.String, testAPIKey)
+
+	var resp provider.ConfigureResponse
+	p.Configure(ctx, provider.ConfigureRequest{
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, vals)},
+	}, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	data := resp.ResourceData.(*providerData)
+	if data.client != nil || !data.keyUnknown {
+		t.Fatalf("expected no client and keyUnknown, got %+v", data)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.requests) != 0 {
+		t.Fatalf("expected no request, got %v", f.requests)
+	}
+}

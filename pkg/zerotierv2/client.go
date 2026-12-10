@@ -113,7 +113,7 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if wait <= 0 {
 			if resp != nil {
 				_ = resp.Body.Close()
-				return nil, fmt.Errorf("%s %s: status %d after retries", req.Method, req.URL.Path, status)
+				return nil, &statusError{code: status}
 			}
 			return nil, fmt.Errorf("%s %s: %w (after retries)", req.Method, req.URL.Path, err)
 		}

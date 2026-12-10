@@ -5,8 +5,12 @@ package zerotierv2
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -32,9 +36,11 @@ type providerModel struct {
 }
 
 // providerData is handed to every resource. client is nil when no V2 API key
-// is configured, so a V1-only configuration still works.
+// is configured, so a V1-only configuration still works. keyUnknown is true
+// when the key is not known yet, for example at plan time.
 type providerData struct {
-	client *centralv2.ClientWithResponses
+	client     *centralv2.ClientWithResponses
+	keyUnknown bool
 }
 
 // New returns the Central V2 half of the provider.
@@ -81,21 +87,136 @@ func (p *zerotierProvider) Configure(ctx context.Context, req provider.Configure
 		return
 	}
 
-	url := stringOrEnv(cfg.CentralV2URL, "ZEROTIER_CENTRAL_V2_URL", DefaultURL)
-	apiKey := stringOrEnv(cfg.CentralV2APIKey, "ZEROTIER_CENTRAL_V2_API_KEY", "")
-
 	data := &providerData{}
-	if apiKey != "" {
-		client, err := newClient(url, apiKey, fmt.Sprintf("terraform-provider-zerotier/%s", p.version), nil)
-		if err != nil {
-			resp.Diagnostics.AddError("Unable to create Central V2 client", err.Error())
-			return
-		}
-		data.client = client
-	}
-
 	resp.ResourceData = data
 	resp.DataSourceData = data
+
+	// An unknown URL is handled like an unknown key. Falling back to the
+	// default URL could send the key to the wrong host.
+	if !startupInputsKnown(cfg.CentralV2URL, cfg.CentralV2APIKey) {
+		data.keyUnknown = true
+		return
+	}
+
+	apiKey := stringOrEnv(cfg.CentralV2APIKey, "ZEROTIER_CENTRAL_V2_API_KEY", "")
+	if apiKey == "" {
+		return
+	}
+
+	rawURL := stringOrEnv(cfg.CentralV2URL, "ZEROTIER_CENTRAL_V2_URL", DefaultURL)
+	url, err := normalizeURL(rawURL)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Central V2 URL", err.Error())
+		return
+	}
+	if warnInsecureURL(url) {
+		resp.Diagnostics.AddWarning(
+			"Central V2 URL is not HTTPS",
+			fmt.Sprintf("%s is %q. The API key is sent in clear text over plain HTTP.", providerschema.CentralV2URL, url),
+		)
+	}
+
+	client, err := newClient(url, apiKey, fmt.Sprintf("terraform-provider-zerotier/%s", p.version), nil)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to create Central V2 client", err.Error())
+		return
+	}
+
+	// Check the URL and the key once, before any resource runs. A wrong URL
+	// would otherwise look like "object deleted" and empty the state.
+	var statusErr *statusError
+	if err := verifyAccess(ctx, client); err != nil {
+		switch {
+		case errors.Is(err, errKeyRejected):
+			resp.Diagnostics.AddError("Central V2 API key was rejected",
+				fmt.Sprintf("%s answered 401. Check %s.", url, providerschema.CentralV2APIKey))
+		case errors.Is(err, errNotCentral):
+			resp.Diagnostics.AddError("Not a Central V2 API",
+				fmt.Sprintf("%s did not answer like Central V2. %s must be the host only, for example %s.", url, providerschema.CentralV2URL, DefaultURL))
+		case errors.As(err, &statusErr):
+			resp.Diagnostics.AddError("Central V2 startup check failed",
+				fmt.Sprintf("%s answered status %d.", url, statusErr.code))
+		default:
+			resp.Diagnostics.AddError("Unable to reach Central V2", fmt.Sprintf("%s: %s", url, err))
+		}
+		return
+	}
+
+	data.client = client
+}
+
+// normalizeURL removes one trailing "/" and checks the URL. The URL must be
+// the host only, because the client adds the /api/v2 prefix itself.
+func normalizeURL(raw string) (string, error) {
+	trimmed := strings.TrimSuffix(raw, "/")
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%s is not a valid URL: %w", providerschema.CentralV2URL, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("%s must start with http:// or https://, got %q.", providerschema.CentralV2URL, raw)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("%s has no host, got %q.", providerschema.CentralV2URL, raw)
+	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("%s must be the host only, for example %s. Remove %q from %q.", providerschema.CentralV2URL, DefaultURL, u.RequestURI(), raw)
+	}
+	return trimmed, nil
+}
+
+// warnInsecureURL reports whether the URL uses plain HTTP to a host that is
+// not the local machine.
+func warnInsecureURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	switch u.Hostname() {
+	case "localhost", "127.0.0.1", "::1":
+		return false
+	}
+	return true
+}
+
+// startupInputsKnown reports whether the URL and the key are both known. If
+// one is unknown, the provider builds no client and makes no check call.
+func startupInputsKnown(url, key types.String) bool {
+	return !url.IsUnknown() && !key.IsUnknown()
+}
+
+// statusError is an HTTP status that the client or the startup check does not
+// accept. The transport returns it when retries run out.
+type statusError struct{ code int }
+
+func (e *statusError) Error() string { return fmt.Sprintf("status %d after retries", e.code) }
+
+var (
+	errKeyRejected = errors.New("API key rejected")
+	errNotCentral  = errors.New("not a Central V2 API")
+)
+
+// verifyAccess makes one GET /api/v2/org. It returns errKeyRejected for 401
+// and errNotCentral for 404 or a 200 that is not JSON. A key with no role
+// gets an empty list, which passes.
+func verifyAccess(ctx context.Context, c *centralv2.ClientWithResponses) error {
+	res, err := c.ListOrgsWithResponse(ctx, nil)
+	if err != nil {
+		return err
+	}
+	switch res.StatusCode() {
+	case http.StatusOK:
+		if res.JSON200 == nil {
+			return errNotCentral
+		}
+		return nil
+	case http.StatusUnauthorized:
+		return errKeyRejected
+	case http.StatusNotFound:
+		return errNotCentral
+	default:
+		return &statusError{code: res.StatusCode()}
+	}
 }
 
 func (p *zerotierProvider) Resources(_ context.Context) []func() resource.Resource {

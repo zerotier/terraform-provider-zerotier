@@ -14,7 +14,8 @@ import (
 
 // baseResource carries the Central V2 client into each resource.
 type baseResource struct {
-	client *centralv2.ClientWithResponses
+	client     *centralv2.ClientWithResponses
+	keyUnknown bool
 }
 
 func (r *baseResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -29,6 +30,7 @@ func (r *baseResource) Configure(_ context.Context, req resource.ConfigureReques
 	}
 
 	r.client = data.client
+	r.keyUnknown = data.keyUnknown
 }
 
 // api returns the client, or records an error if no V2 API key is configured.

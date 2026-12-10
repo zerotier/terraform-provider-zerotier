@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,12 +164,15 @@ func TestRetryAfterIsCapped(t *testing.T) {
 }
 
 func TestRetryResendsBody(t *testing.T) {
+	var mu sync.Mutex
 	var bodies []string
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		buf := new(bytes.Buffer)
 		_, _ = buf.ReadFrom(r.Body)
+		mu.Lock()
 		bodies = append(bodies, buf.String())
+		mu.Unlock()
 		if calls.Add(1) == 1 {
 			w.WriteHeader(http.StatusBadGateway)
 			return
@@ -186,6 +190,8 @@ func TestRetryResendsBody(t *testing.T) {
 	if _, err := c.UpdateNetworkGroupWithResponse(context.Background(), "abc", centralv2.UpdateNetworkGroupJSONRequestBody{Name: &name}); err != nil {
 		t.Fatal(err)
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if len(bodies) != 2 || bodies[0] == "" || bodies[0] != bodies[1] {
 		t.Fatalf("expected the same body twice, got %q", bodies)
 	}
