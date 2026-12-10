@@ -217,9 +217,16 @@ func (r *apiKeyResource) Delete(ctx context.Context, req resource.DeleteRequest,
 		return
 	}
 
-	res, err := api.DeleteApiKeyWithResponse(ctx, state.ID.ValueString())
-	if err := checkNoBody(err, deref(res).HTTPResponse, deref(res).Body); err != nil && !isGone(err) {
-		resp.Diagnostics.AddError("Unable to delete API key", err.Error())
+	id := state.ID.ValueString()
+	res, err := api.DeleteApiKeyWithResponse(ctx, id)
+	get := func(ctx context.Context) error {
+		res, err := api.GetApiKeyWithResponse(ctx, id)
+		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		return err
+	}
+	cs := []container{accountsContainer(orgFromServiceAccountID(state.ServiceAccountID.ValueString()))}
+	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), get, cs); err != nil {
+		addDeleteError(&resp.Diagnostics, "Unable to delete API key", "API key", id, err)
 	}
 }
 

@@ -215,11 +215,19 @@ func (r *memberResource) Delete(ctx context.Context, req resource.DeleteRequest,
 		return
 	}
 
-	res, err := api.RemoveNetworkMembersWithResponse(ctx, state.NetworkID.ValueString(), []centralv2.DeleteMembersRequest{
-		{DeviceId: state.DeviceID.ValueString()},
+	networkID, deviceID := state.NetworkID.ValueString(), state.DeviceID.ValueString()
+	res, err := api.RemoveNetworkMembersWithResponse(ctx, networkID, []centralv2.DeleteMembersRequest{
+		{DeviceId: deviceID},
 	})
-	if err := checkNoBody(err, deref(res).HTTPResponse, deref(res).Body); err != nil && !isGone(err) {
-		resp.Diagnostics.AddError("Unable to delete member", err.Error())
+	get := func(ctx context.Context) error {
+		res, err := api.GetNetworkMemberWithResponse(ctx, networkID, deviceID)
+		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		return err
+	}
+	anc := loadAncestors(ctx, req.Private)
+	cs := []container{groupContainer(anc.GroupID), orgContainer(anc.OrgID)}
+	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), get, cs); err != nil {
+		addDeleteError(&resp.Diagnostics, "Unable to delete member", "Member", state.ID.ValueString(), err)
 	}
 }
 

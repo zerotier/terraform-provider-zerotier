@@ -81,34 +81,7 @@ var unknownObjectCodes = map[int]bool{
 	5201: true, // api key
 }
 
-// isGone reports whether err means the object no longer exists. Central V2
-// says so in three ways:
-//
-//   - 403: it checks permissions before looking an object up, and deleting an
-//     object removes its permission tuples, so a deleted network group,
-//     network, service account or API key (or a member of a deleted network)
-//     reads as forbidden.
-//   - 400 with an "unknown <object>" code: a member removed from a network
-//     that still exists (code 4101).
-//   - 404.
-//
-// Only Delete uses it. Read uses classify and readGone, because a 403 can
-// also mean that the key lost access.
-func isGone(err error) bool {
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
-		return false
-	}
-	switch apiErr.StatusCode {
-	case http.StatusNotFound, http.StatusForbidden:
-		return true
-	case http.StatusBadRequest:
-		return unknownObjectCodes[apiErr.Code]
-	}
-	return false
-}
-
-// errClass sorts an error from a Read for gone detection.
+// errClass sorts an error from a Read or a Delete for gone detection.
 type errClass int
 
 const (

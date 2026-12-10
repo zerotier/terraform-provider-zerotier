@@ -3,6 +3,7 @@ package zerotierv2
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -19,7 +20,8 @@ import (
 // does not prove a delete. On a 403, readGone asks Central if the key can
 // create children in the object's container (F14). A key that can create
 // children can read and delete every child (F16). So if the answer is
-// "allowed", the 403 means that the object does not exist.
+// "allowed", the 403 means that the object does not exist. Delete uses the
+// same check in deleteGone, after a GET of the object.
 
 // ancestorsKey is the private state key for the ancestors of an object.
 const ancestorsKey = "ancestors"
@@ -208,17 +210,73 @@ func removeGone(ctx context.Context, kind, id, reason string, resp *resource.Rea
 // addNotSure reports a 403 that the permission check cannot explain. The
 // state is not changed.
 func addNotSure(diags *diag.Diagnostics, kind, id string, probeErr error) {
-	detail := notSureDetail
-	if probeErr != nil {
-		detail += "\n\nThe check failed: " + probeErr.Error()
-	}
-	addNotSureDetail(diags, kind, id, detail)
+	addNotSureDetail(diags, kind, id, (&notSureError{probeErr: probeErr}).Error())
 }
 
 // addNotSureDetail reports a 403 that the provider cannot explain, with a
 // detail for the check that ran. The state is not changed.
 func addNotSureDetail(diags *diag.Diagnostics, kind, id, detail string) {
 	diags.AddError(fmt.Sprintf("Unable to confirm that %s %s was deleted", kind, id), detail)
+}
+
+// errCannotDelete: the DELETE returned 403, but a GET still found the object.
+var errCannotDelete = errors.New("the API key cannot delete this object (403)")
+
+// notSureError: the DELETE and the GET returned 403, and the permission
+// check did not say "allowed". probeErr is the error of the check, if any.
+type notSureError struct {
+	probeErr error
+}
+
+func (e *notSureError) Error() string {
+	if e.probeErr != nil {
+		return notSureDetail + "\n\nThe check failed: " + e.probeErr.Error()
+	}
+	return notSureDetail
+}
+
+// deleteGone decides if a Delete is done. deleteErr is the error from the
+// DELETE call. get reads the object again. It returns nil when the object
+// is gone; otherwise the error to show.
+//
+// A read-only key gets 403 on DELETE while the object exists (F17). So a 403
+// is not "gone" until a GET also fails. The GET is a normal request, with
+// the retry for the 500 window after a delete (F6).
+func (r *baseResource) deleteGone(ctx context.Context, deleteErr error, get func(context.Context) error, cs []container) error {
+	switch classify(deleteErr) {
+	case errGone:
+		return nil
+	case errOther:
+		return deleteErr
+	}
+
+	getErr := get(ctx)
+	if getErr == nil {
+		return errCannotDelete
+	}
+	switch classify(getErr) {
+	case errGone:
+		return nil
+	case errForbidden:
+		allowed, probeErr := r.canCreateIn(ctx, cs)
+		if allowed {
+			return nil
+		}
+		return &notSureError{probeErr: probeErr}
+	}
+	return getErr
+}
+
+// addDeleteError reports an error from deleteGone. A "not sure" error gets
+// the same text as in Read. The other errors get summary, and a detail that
+// names the object. The state is not changed.
+func addDeleteError(diags *diag.Diagnostics, summary, kind, id string, err error) {
+	var ns *notSureError
+	if errors.As(err, &ns) {
+		addNotSure(diags, kind, id, ns.probeErr)
+		return
+	}
+	diags.AddError(summary, fmt.Sprintf("%s %s: %s", kind, id, err))
 }
 
 // orgFromServiceAccountID returns the org ID in a service account ID,

@@ -223,12 +223,7 @@ resource "zerotier_v2_api_key" "k" {
 func (f *fakeCentral) expectCounts(groups, networks, members, accounts, keys int) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		var got [5]int
-		f.lock(func() {
-			got = [5]int{len(f.groups), len(f.networks), 0, len(f.accounts), len(f.keys)}
-			for _, m := range f.members {
-				got[2] += len(m)
-			}
-		})
+		f.lock(func() { got = f.objectCounts() })
 		if want := [5]int{groups, networks, members, accounts, keys}; got != want {
 			return fmt.Errorf("groups, networks, members, accounts, keys = %v, want %v", got, want)
 		}

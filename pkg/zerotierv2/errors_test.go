@@ -10,11 +10,11 @@ func TestNewAPIError(t *testing.T) {
 	resp := func(status int) *http.Response { return &http.Response{StatusCode: status} }
 
 	tests := []struct {
-		name     string
-		status   int
-		body     string
-		want     []string
-		wantGone bool
+		name      string
+		status    int
+		body      string
+		want      []string
+		wantClass errClass
 	}{
 		{
 			name:   "402 covers missing features and exceeded limits",
@@ -23,11 +23,11 @@ func TestNewAPIError(t *testing.T) {
 			want:   []string{"402", "doesn't include the feature", "public networks", "exceed a plan limit", "authorized devices"},
 		},
 		{
-			name:     "removed member",
-			status:   http.StatusBadRequest,
-			body:     `{"code":4101,"message":"unknown network member"}`,
-			want:     []string{"400", "unknown network member"},
-			wantGone: true,
+			name:      "removed member",
+			status:    http.StatusBadRequest,
+			body:      `{"code":4101,"message":"unknown network member"}`,
+			want:      []string{"400", "unknown network member"},
+			wantClass: errGone,
 		},
 		{
 			name:   "other 400 keeps field details",
@@ -36,11 +36,11 @@ func TestNewAPIError(t *testing.T) {
 			want:   []string{"invalid request", "name: too short"},
 		},
 		{
-			name:     "deleted object",
-			status:   http.StatusForbidden,
-			body:     `{"message":"403 Forbidden"}`,
-			want:     []string{"403"},
-			wantGone: true,
+			name:      "403",
+			status:    http.StatusForbidden,
+			body:      `{"message":"403 Forbidden"}`,
+			want:      []string{"403"},
+			wantClass: errForbidden,
 		},
 		{
 			name:   "non-JSON body",
@@ -58,8 +58,8 @@ func TestNewAPIError(t *testing.T) {
 					t.Errorf("error %q does not contain %q", err, w)
 				}
 			}
-			if got := isGone(err); got != tc.wantGone {
-				t.Errorf("isGone = %v, want %v", got, tc.wantGone)
+			if got := classify(err); got != tc.wantClass {
+				t.Errorf("classify = %v, want %v", got, tc.wantClass)
 			}
 		})
 	}

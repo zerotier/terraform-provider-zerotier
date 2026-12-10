@@ -167,9 +167,16 @@ func (r *serviceAccountResource) Delete(ctx context.Context, req resource.Delete
 		return
 	}
 
-	res, err := api.DeleteServiceAccountWithResponse(ctx, state.ID.ValueString())
-	if err := checkNoBody(err, deref(res).HTTPResponse, deref(res).Body); err != nil && !isGone(err) {
-		resp.Diagnostics.AddError("Unable to delete service account", err.Error())
+	id := state.ID.ValueString()
+	res, err := api.DeleteServiceAccountWithResponse(ctx, id)
+	get := func(ctx context.Context) error {
+		res, err := api.GetServiceAccountWithResponse(ctx, id)
+		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		return err
+	}
+	cs := []container{accountsContainer(orgFromServiceAccountID(id))}
+	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), get, cs); err != nil {
+		addDeleteError(&resp.Diagnostics, "Unable to delete service account", "Service account", id, err)
 	}
 }
 

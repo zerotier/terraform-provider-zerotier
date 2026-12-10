@@ -141,9 +141,16 @@ func (r *networkGroupResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 
-	res, err := api.DeleteNetworkGroupWithResponse(ctx, state.ID.ValueString())
-	if err := checkNoBody(err, deref(res).HTTPResponse, deref(res).Body); err != nil && !isGone(err) {
-		resp.Diagnostics.AddError("Unable to delete network group", err.Error())
+	id := state.ID.ValueString()
+	res, err := api.DeleteNetworkGroupWithResponse(ctx, id)
+	get := func(ctx context.Context) error {
+		res, err := api.GetNetworkGroupWithResponse(ctx, id)
+		_, err = check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
+		return err
+	}
+	cs := []container{orgContainer(state.OrgID.ValueString())}
+	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), get, cs); err != nil {
+		addDeleteError(&resp.Diagnostics, "Unable to delete network group", "Network group", id, err)
 	}
 }
 
