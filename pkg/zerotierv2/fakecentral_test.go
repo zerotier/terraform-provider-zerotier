@@ -75,9 +75,13 @@ type fakeCentral struct {
 	// gateway404: a gateway in front of Central answers every request
 	// except GET /api/v2/org with a JSON 404, as for an unknown route.
 	gateway404 bool
+	// memberOutage: the next N member writes (upsert, status call and
+	// member delete) return 503 and change nothing.
+	memberOutage int
 
 	// Records for tests. Read them inside f.lock.
 	requests     []string // "METHOD path" for each request
+	windowErrors []string // "METHOD path" for each 500 in the error window
 	unauthorized int      // requests answered with 401
 	// onRequest runs when a request arrives, before the handler and before
 	// the fake takes its lock.
@@ -378,10 +382,22 @@ func (f *fakeCentral) checkPermissions(w http.ResponseWriter, r *http.Request) {
 // instead if a GET read the object before the delete.
 func (f *fakeCentral) missing(w http.ResponseWriter, id string) {
 	if at, ok := f.deleted[id]; ok && f.wasRead[id] && time.Since(at) < f.errorWindow {
+		f.windowErrors = append(f.windowErrors, f.requests[len(f.requests)-1])
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "500 Internal error"})
 		return
 	}
 	forbidden(w)
+}
+
+// memberDown answers 503 and returns true while memberOutage is on. Each
+// member write calls it first.
+func (f *fakeCentral) memberDown(w http.ResponseWriter) bool {
+	if f.memberOutage <= 0 {
+		return false
+	}
+	f.memberOutage--
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "503 Service Unavailable"})
+	return true
 }
 
 // markDeleted records the delete time of an object for the error window.
@@ -674,6 +690,9 @@ func (f *fakeCentral) getMember(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeCentral) upsertMember(w http.ResponseWriter, r *http.Request) {
+	if f.memberDown(w) {
+		return
+	}
 	f.memberWrite(r.PathValue("id"))
 	if f.failUpserts > 0 {
 		f.failUpserts--
@@ -733,6 +752,9 @@ func (f *fakeCentral) autoAssign(n *fakeNetwork, m *fakeMember) {
 }
 
 func (f *fakeCentral) memberStatus(w http.ResponseWriter, r *http.Request) {
+	if f.memberDown(w) {
+		return
+	}
 	overlapped := f.memberWrite(r.PathValue("id"))
 	if f.failStatus != 0 {
 		writeJSON(w, f.failStatus, map[string]string{"message": http.StatusText(f.failStatus)})
@@ -766,6 +788,9 @@ func (f *fakeCentral) memberStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeCentral) deleteMembers(w http.ResponseWriter, r *http.Request) {
+	if f.memberDown(w) {
+		return
+	}
 	n, ok := f.networks[r.PathValue("id")]
 	if !ok {
 		f.missing(w, r.PathValue("id"))

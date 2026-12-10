@@ -186,10 +186,21 @@ func startupInputsKnown(url, key types.String) bool {
 }
 
 // statusError is an HTTP status that the client or the startup check does not
-// accept. The transport returns it when retries run out.
-type statusError struct{ code int }
+// accept. The transport returns it with retried set when retries run out.
+type statusError struct {
+	code    int
+	retried bool
+}
 
-func (e *statusError) Error() string { return fmt.Sprintf("status %d after retries", e.code) }
+func (e *statusError) Error() string {
+	if e.retried {
+		return fmt.Sprintf("status %d after retries", e.code)
+	}
+	return fmt.Sprintf("status %d", e.code)
+}
+
+// Is makes errors.Is(err, errRetriesRanOut) true when retries ran out.
+func (e *statusError) Is(target error) bool { return e.retried && target == errRetriesRanOut }
 
 var (
 	errKeyRejected = errors.New("API key rejected")
@@ -198,9 +209,9 @@ var (
 
 // verifyAccess makes one GET /api/v2/org. It returns errKeyRejected for 401
 // and errNotCentral for 404 or a 200 that is not JSON. A key with no role
-// gets an empty list, which passes.
+// gets an empty list, which passes. Its retries use startupBudget.
 func verifyAccess(ctx context.Context, c *centralv2.ClientWithResponses) error {
-	res, err := c.ListOrgsWithResponse(ctx, nil)
+	res, err := c.ListOrgsWithResponse(withRetryBudget(ctx, startupBudget), nil)
 	if err != nil {
 		return err
 	}

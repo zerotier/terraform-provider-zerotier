@@ -260,6 +260,11 @@ func TestMemberStatusWaitStopsOnCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A long wait, so that the deadline surely comes during it.
+	old := statusBackoff
+	statusBackoff = [statusAttempts - 1]time.Duration{time.Minute, time.Minute}
+	t.Cleanup(func() { statusBackoff = old })
+
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -267,8 +272,148 @@ func TestMemberStatusWaitStopsOnCancel(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("error %v, want context.DeadlineExceeded", err)
 	}
-	// The first wait is 250 ms.
-	if d := time.Since(start); d >= 250*time.Millisecond {
-		t.Errorf("setMemberStatus returned after %s, want less than 250 ms", d)
+	if d := time.Since(start); d >= 30*time.Second {
+		t.Errorf("setMemberStatus returned after %s, want soon after the 100 ms deadline", d)
 	}
+}
+
+// resetOutages clears the outage marks before and after a test. The marks
+// are global, and the fakes reuse network IDs.
+func resetOutages(t *testing.T) {
+	reset := func() {
+		outages.Lock()
+		defer outages.Unlock()
+		outages.at = map[string]time.Time{}
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
+// setOutageWindow changes outageWindow for the rest of the test.
+func setOutageWindow(t *testing.T, d time.Duration) {
+	outages.Lock()
+	defer outages.Unlock()
+	old := outageWindow
+	outageWindow = d
+	t.Cleanup(func() {
+		outages.Lock()
+		defer outages.Unlock()
+		outageWindow = old
+	})
+}
+
+// outageMembers is a config with n members on one network.
+func outageMembers(f *fakeCentral, n int, name string) string {
+	return providerConfig(f) + goneGroup + goneNetwork("prod") + fmt.Sprintf(`
+resource "zerotier_v2_member" "m" {
+  count      = %d
+  network_id = zerotier_v2_network.n.id
+  device_id  = format("%%010x", count.index + 1)
+  name       = %q
+}
+`, n, name)
+}
+
+// In an outage, each member write would use the whole retry budget, one
+// after the other on one network. After one write runs out of retries, the
+// next writes on that network do not retry. So 6 members fail in about one
+// budget, not six, and each member reports its error.
+func TestMemberOutageFailsFast(t *testing.T) {
+	const budget = time.Second
+	setRetryBudget(t, budget)
+	resetOutages(t)
+	f := newFakeCentral(t)
+	network := providerConfig(f) + goneGroup + goneNetwork("prod")
+	var start time.Time
+	var elapsed time.Duration
+	var mark int
+	var netID string
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV5ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{Config: network},
+			{
+				PreConfig: func() {
+					netID = onlyID(t, f, func() map[string]*fakeNetwork { return f.networks })
+					f.lock(func() { f.memberOutage = 1000 })
+					mark = f.mark()
+					start = time.Now()
+				},
+				Config:      outageMembers(f, 6, "m"),
+				ExpectError: regexp.MustCompile(`(?s)(Unable to update member.*503.*){6}`),
+			},
+			{
+				PreConfig: func() {
+					elapsed = time.Since(start)
+					f.lock(func() { f.memberOutage = 0 })
+				},
+				Config: network,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+		},
+	})
+
+	t.Logf("6 member writes in an outage: %s", elapsed)
+	if elapsed > 3*budget+budget/2 {
+		t.Errorf("6 member writes took %s, want about one budget (%s)", elapsed, budget)
+	}
+	retried := 0
+	for i := range 6 {
+		if f.countSince(mark, fmt.Sprintf("POST /api/v2/network/%s/member/%010x", netID, i+1)) > 1 {
+			retried++
+		}
+	}
+	if retried != 1 {
+		t.Errorf("%d member writes retried, want 1: the first one", retried)
+	}
+}
+
+// The writes retry again when the outage window has passed, and a write
+// that passes clears the outage mark.
+func TestMemberOutageWindowEnds(t *testing.T) {
+	setRetryBudget(t, 300*time.Millisecond)
+	resetOutages(t)
+	f := newFakeCentral(t)
+	network := providerConfig(f) + goneGroup + goneNetwork("prod")
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV5ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{Config: network},
+			{
+				// The write runs out of retries and sets the mark.
+				PreConfig:   func() { f.lock(func() { f.memberOutage = 1000 }) },
+				Config:      outageMembers(f, 1, "a"),
+				ExpectError: regexp.MustCompile(`Unable to update member`),
+			},
+			{
+				// Inside the window, one 503 fails the write: no retry.
+				PreConfig:   func() { f.lock(func() { f.memberOutage = 1 }) },
+				Config:      outageMembers(f, 1, "a"),
+				ExpectError: regexp.MustCompile(`Unable to update member`),
+			},
+			{
+				// After the window, the write retries the 503 and passes.
+				PreConfig: func() {
+					setOutageWindow(t, time.Millisecond)
+					f.lock(func() { f.memberOutage = 1 })
+				},
+				Config: outageMembers(f, 1, "a"),
+				Check:  f.expectCounts(1, 1, 1, 0, 0),
+			},
+			{
+				// The write that passed cleared the mark. With a long window
+				// again, the next write still retries.
+				PreConfig: func() {
+					setOutageWindow(t, time.Hour)
+					f.lock(func() { f.memberOutage = 1 })
+				},
+				Config: outageMembers(f, 1, "b"),
+				Check:  resource.TestCheckResourceAttr("zerotier_v2_member.m.0", "name", "b"),
+			},
+		},
+	})
 }

@@ -3,6 +3,7 @@ package zerotierv2
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,6 +26,23 @@ const (
 // retryBudget is the total time that one request may wait between attempts.
 // Tests change it.
 var retryBudget = 30 * time.Second
+
+// startupBudget is the retry budget of the startup check. A wrong host name
+// must not cost a long wait at each plan. Tests change it.
+var startupBudget = 5 * time.Second
+
+type budgetKey struct{}
+
+// withRetryBudget sets the retry budget of every request made with ctx, in
+// place of retryBudget.
+func withRetryBudget(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, budgetKey{}, d)
+}
+
+// errRetriesRanOut marks the error of a request that failed after its retry
+// budget ran out, for a status and for a connection error. Test for it with
+// errors.Is.
+var errRetriesRanOut = errors.New("after retries")
 
 type noRetryKey struct{}
 
@@ -71,7 +89,11 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
-	deadline := time.Now().Add(retryBudget)
+	budget := retryBudget
+	if d, ok := ctx.Value(budgetKey{}).(time.Duration); ok {
+		budget = d
+	}
+	deadline := time.Now().Add(budget)
 	backoff := firstBackoff
 	for attempt := 1; ; attempt++ {
 		attemptReq := req.Clone(ctx)
@@ -103,7 +125,8 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			backoff = maxBackoff
 		}
 		if resp != nil && status == http.StatusTooManyRequests {
-			if secs, perr := strconv.Atoi(resp.Header.Get("Retry-After")); perr == nil && secs >= 0 {
+			// A value of 0 or less, or a date, keeps the normal backoff.
+			if secs, perr := strconv.Atoi(resp.Header.Get("Retry-After")); perr == nil && secs > 0 {
 				wait = time.Duration(secs) * time.Second
 			}
 		}
@@ -113,9 +136,9 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if wait <= 0 {
 			if resp != nil {
 				_ = resp.Body.Close()
-				return nil, &statusError{code: status}
+				return nil, &statusError{code: status, retried: true}
 			}
-			return nil, fmt.Errorf("%s %s: %w (after retries)", req.Method, req.URL.Path, err)
+			return nil, fmt.Errorf("%s %s: %w (%w)", req.Method, req.URL.Path, err, errRetriesRanOut)
 		}
 		if resp != nil {
 			_, _ = io.Copy(io.Discard, resp.Body)

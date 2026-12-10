@@ -230,12 +230,15 @@ func (r *memberResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	networkID, deviceID := state.NetworkID.ValueString(), state.DeviceID.ValueString()
 	unlock := lockNetwork(networkID)
 	defer unlock()
+	ctx = memberWriteContext(ctx, networkID)
 	res, err := api.RemoveNetworkMembersWithResponse(ctx, networkID, []centralv2.DeleteMembersRequest{
 		{DeviceId: deviceID},
 	})
 	anc := loadAncestors(ctx, req.Private)
 	cs := []container{groupContainer(anc.GroupID), orgContainer(anc.OrgID)}
-	if err := r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), getMember(api, networkID, deviceID), cs); err != nil {
+	err = r.deleteGone(ctx, checkNoBody(err, deref(res).HTTPResponse, deref(res).Body), getMember(api, networkID, deviceID), cs)
+	recordMemberWrite(networkID, err)
+	if err != nil {
 		addDeleteError(&resp.Diagnostics, "Unable to delete member", "Member", state.ID.ValueString(), err)
 	}
 }
@@ -274,7 +277,8 @@ func (r *memberResource) ImportState(ctx context.Context, req resource.ImportSta
 
 // apply writes the member's settings (the update endpoint also creates it),
 // then moves it to the planned status, which has its own endpoints. It holds
-// the lock of the network for all of these calls.
+// the lock of the network for all of these calls. In an outage, the calls do
+// not retry (see memberWriteContext).
 func (r *memberResource) apply(ctx context.Context, api *centralv2.ClientWithResponses, plan memberModel, diags *diag.Diagnostics) *centralv2.NetworkMember {
 	networkID, deviceID := plan.NetworkID.ValueString(), plan.DeviceID.ValueString()
 
@@ -296,19 +300,20 @@ func (r *memberResource) apply(ctx context.Context, api *centralv2.ClientWithRes
 
 	unlock := lockNetwork(networkID)
 	defer unlock()
+	ctx = memberWriteContext(ctx, networkID)
 	res, err := api.UpdateNetworkMemberWithResponse(ctx, networkID, deviceID, body)
 	member, err := check(err, deref(res).JSON200, deref(res).HTTPResponse, deref(res).Body)
 	if err != nil {
+		recordMemberWrite(networkID, err)
 		diags.AddError("Unable to update member", err.Error())
 		return nil
 	}
 
 	want := centralv2.NetworkMemberStatus(plan.Status.ValueString())
-	if member.Status == want {
-		return member
+	if member.Status != want {
+		member, err = setMemberStatus(ctx, api, networkID, deviceID, want)
 	}
-
-	member, err = setMemberStatus(ctx, api, networkID, deviceID, want)
+	recordMemberWrite(networkID, err)
 	if err != nil {
 		diags.AddError(fmt.Sprintf("Unable to set member status to %s", want), err.Error())
 		return nil

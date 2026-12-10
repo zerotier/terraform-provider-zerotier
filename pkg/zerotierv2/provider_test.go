@@ -2,11 +2,14 @@ package zerotierv2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -120,8 +123,16 @@ func TestNormalizeURL(t *testing.T) {
 	}
 }
 
+// setStartupBudget changes the retry budget of the startup check for one
+// test.
+func setStartupBudget(t *testing.T, d time.Duration) {
+	old := startupBudget
+	startupBudget = d
+	t.Cleanup(func() { startupBudget = old })
+}
+
 func TestUnreachableURL(t *testing.T) {
-	setRetryBudget(t, 0)
+	setStartupBudget(t, 0)
 	f := newFakeCentral(t)
 	startupCase(t, f, providerBlock("http://127.0.0.1:1", testAPIKey), "Unable to reach Central V2")
 }
@@ -136,7 +147,7 @@ func TestOtherStatusFailsStartup(t *testing.T) {
 }
 
 func TestServerErrorFailsStartup(t *testing.T) {
-	setRetryBudget(t, 0)
+	setStartupBudget(t, 0)
 	f := newFakeCentral(t)
 	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -198,5 +209,39 @@ func TestUnknownURLMakesNoRequest(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.requests) != 0 {
 		t.Fatalf("expected no request, got %v", f.requests)
+	}
+}
+
+// The startup check has its own short retry budget, carried in the request
+// context. The budget of the other requests does not change.
+func TestStartupCheckHasItsOwnBudget(t *testing.T) {
+	setRetryBudget(t, 5*time.Second)
+	setStartupBudget(t, 300*time.Millisecond)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	c, err := newClient(srv.URL, testAPIKey, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	err = verifyAccess(context.Background(), c)
+
+	var statusErr *statusError
+	if !errors.As(err, &statusErr) || statusErr.code != http.StatusServiceUnavailable {
+		t.Errorf("got %v, want status 503 after retries", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("the startup check took %s, want about 300ms", d)
+	}
+	if n := calls.Load(); n < 2 {
+		t.Errorf("got %d calls, want a retry", n)
+	}
+	if retryBudget != 5*time.Second {
+		t.Errorf("retryBudget is %s after the check, want 5s", retryBudget)
 	}
 }

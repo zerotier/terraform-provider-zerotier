@@ -3,6 +3,7 @@ package zerotierv2
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,8 +29,11 @@ func setRetryBudget(t *testing.T, d time.Duration) {
 
 // A network that was deleted outside Terraform makes Central answer 500 for
 // a short time. The retry waits for the 403 and the network is re-created.
+// The error window is long, so that the first GET surely gets a 500.
 func TestRetryAfterDelete500(t *testing.T) {
 	f := newFakeCentral(t)
+	f.errorWindow = 2 * time.Second
+	var oldID string
 
 	config := providerConfig(f) + fmt.Sprintf(`
 resource "zerotier_v2_network_group" "g" {
@@ -49,12 +53,11 @@ resource "zerotier_v2_network" "n" {
 			{Config: config},
 			{
 				PreConfig: func() {
+					oldID = onlyID(t, f, func() map[string]*fakeNetwork { return f.networks })
 					f.lock(func() {
-						for id := range f.networks {
-							delete(f.networks, id)
-							f.markDeleted(id)
-							f.wasRead[id] = true
-						}
+						delete(f.networks, oldID)
+						f.markDeleted(oldID)
+						f.wasRead[oldID] = true
 						f.requests = nil
 					})
 				},
@@ -68,16 +71,14 @@ resource "zerotier_v2_network" "n" {
 		},
 	})
 
-	var gets int
-	f.lock(func() {
-		for _, r := range f.requests {
-			if strings.HasPrefix(r, "GET /api/v2/network/") {
-				gets++
-			}
-		}
-	})
-	if gets < 2 {
-		t.Fatalf("expected the refresh to retry after the 500, got %d GET requests", gets)
+	get := "GET /api/v2/network/" + oldID
+	var errors500 int
+	f.lock(func() { errors500 = countIn(f.windowErrors, get) })
+	if errors500 == 0 {
+		t.Fatalf("the fake sent no 500 for %s: the test proves nothing", get)
+	}
+	if gets := f.countSince(0, get); gets <= errors500 {
+		t.Fatalf("%d GETs and %d answers 500: the GET was not sent again after the 500", gets, errors500)
 	}
 }
 
@@ -288,5 +289,132 @@ func TestCreateContextSurvivesCancel(t *testing.T) {
 	// failCreates makes the fake answer 500. The create is not retried.
 	if posts != 1 {
 		t.Fatalf("expected one POST, got %d", posts)
+	}
+}
+
+// Retry-After: 0 falls back to the normal backoff. It must not end the retry.
+func TestRetryAfterZeroRetries(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	c, err := newClient(srv.URL, testAPIKey, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetNetworkWithResponse(context.Background(), "abc"); err != nil {
+		t.Fatalf("got %v, want a retry that passes", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("got %d calls, want 2", n)
+	}
+}
+
+// A connection that closes before an answer is retried.
+func TestConnectionErrorIsRetried(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	c, err := newClient(srv.URL, testAPIKey, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetNetworkWithResponse(context.Background(), "abc"); err != nil {
+		t.Fatalf("got %v, want a retry that passes", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("got %d calls, want 2", n)
+	}
+}
+
+// A small Retry-After is obeyed: the second attempt comes no earlier.
+func TestRetryAfterIsObeyed(t *testing.T) {
+	var mu sync.Mutex
+	var times []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		times = append(times, time.Now())
+		first := len(times) == 1
+		mu.Unlock()
+		if first {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	c, err := newClient(srv.URL, testAPIKey, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetNetworkWithResponse(context.Background(), "abc"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(times) != 2 {
+		t.Fatalf("got %d calls, want 2", len(times))
+	}
+	if gap := times[1].Sub(times[0]); gap < time.Second {
+		t.Fatalf("the second attempt came after %s, want at least 1s", gap)
+	}
+}
+
+// A cancel during the wait between two attempts returns at once.
+func TestCancelDuringBackoff(t *testing.T) {
+	answered := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A wait of 10 s. The cancel comes 500 ms after the answer, so it
+		// comes during the wait.
+		w.Header().Set("Retry-After", "10")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.(http.Flusher).Flush()
+		select {
+		case answered <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+
+	c, err := newClient(srv.URL, testAPIKey, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-answered
+		time.Sleep(500 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err = c.GetNetworkWithResponse(ctx, "abc")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v, want context.Canceled", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("returned after %s, want at once after the cancel", d)
 	}
 }
