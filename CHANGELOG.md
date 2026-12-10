@@ -5,29 +5,14 @@
 - Adding provider settings zerotier_central_v2_url and zerotier_central_v2_api_key (ZEROTIER_CENTRAL_V2_URL, ZEROTIER_CENTRAL_V2_API_KEY)
 - zerotier_central_token is now optional; only the Central V1 resources need it
 - The Central V2 resources use the Terraform plugin framework, served alongside the existing resources with terraform-plugin-mux (still plugin protocol 5)
-- The provider checks the Central V2 URL and API key at startup.
-- The provider stops with a clear error for a wrong URL or a URL with a path.
-- The provider stops with a clear error when Central rejects the API key.
-- A 403 on read no longer removes a V2 resource from state.
-- After a 403 on read, the provider confirms the deletion with a permission check.
-- A 404 that does not come from Central no longer removes a V2 resource from state.
-- The provider stops with "Unable to confirm that ... was deleted" when the permission check cannot confirm a deletion.
-- A V2 destroy fails when the API key cannot delete the object.
-- The Central V2 client retries the statuses 429, 500, 502, 503 and 504.
-- The Central V2 client times out a request after 60 seconds.
-- The Central V2 client never retries a create.
-- A V2 create finishes and saves its state when Terraform is interrupted.
-- Member changes on one network run one at a time.
-- The provider checks the member status after each member change.
-- A different spelling of the same expires instant no longer replaces a V2 API key.
-- The expires value of a V2 API key allows at most 6 fraction digits.
-- A V2 service account slug has 2 to 32 characters in lower case, with no "/", "@" or white space.
-- A missing V1 token or V2 API key gives an error at plan time.
-- The provider validates V2 network pools, DNS settings and routes at plan time.
-- Each V2 network route requires via.
-- The provider validates V2 name and description lengths and import IDs at plan time.
-- The provider logs each Central V2 request at debug level with method, path, status and duration.
-- The debug log of a Central V2 request has no headers and no bodies.
+- When a V2 API key is set, the provider checks the Central V2 URL and the key at startup
+- The provider removes a V2 resource from state only with proof of its deletion, else it stops with "Unable to confirm that ... was deleted"
+- A V2 destroy fails when the API key cannot delete the object
+- Each V2 request has a 60-second limit and up to 30 seconds of retries for 429, 500, 502, 503, 504 and connection errors, except creates
+- V2 member changes on one network run one at a time, each with a status check
+- A missing V1 token or V2 API key is an error at plan time
+- The provider validates V2 network settings, name and description lengths, slugs, expires values and import IDs before any request to Central
+- The provider logs each Central V2 request at debug level with its method, path, status, duration and attempt, without headers or bodies
 
 ## v1.6.0
 - Adding support for sso_exempt to zerotier_member
