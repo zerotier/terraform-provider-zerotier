@@ -72,9 +72,10 @@ type fakeCentral struct {
 	// forbidKeyRead: GET api-key/{id} returns 403 for every key. The
 	// service account still lists its keys.
 	forbidKeyRead bool
-	// gateway404: a gateway in front of Central answers every request
-	// except GET /api/v2/org with a JSON 404, as for an unknown route.
-	gateway404 bool
+	// route404: a gateway in front of Central answers each object route
+	// with a JSON 404, as for an unknown route. GET /api/v2/org and the
+	// permission check still reach Central, so an admin key gets "allowed".
+	route404 bool
 	// memberOutage: the next N member writes (upsert, status call and
 	// member delete) return 503 and change nothing.
 	memberOutage int
@@ -195,6 +196,9 @@ const keyTimeLayout = "2006-01-02T15:04:05.999999Z"
 const fakeTime = "2026-11-03T12:00:00Z"
 
 func newFakeCentral(t *testing.T) *fakeCentral {
+	// The outage marks are global. Clear them, so that one test cannot
+	// change another.
+	resetOutages(t)
 	f := &fakeCentral{
 		t:        t,
 		groups:   map[string]*fakeGroup{},
@@ -248,7 +252,7 @@ func newFakeCentral(t *testing.T) *fakeCentral {
 		defer f.mu.Unlock()
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path)
 
-		if f.gateway404 && r.URL.Path != "/api/v2/org" {
+		if f.route404 && r.URL.Path != "/api/v2/org" && r.URL.Path != checkPermissionsPath {
 			writeJSON(w, http.StatusNotFound, map[string]string{"message": "no Route matched with those values"})
 			return
 		}

@@ -15,10 +15,6 @@ type APIError struct {
 	Code       int // Central's error code, when the body has one
 	Message    string
 	Details    []string
-
-	// centralBody is true when the body was a Central JSON error with a
-	// message. A wrong path gets plain text instead.
-	centralBody bool
 }
 
 func (e *APIError) Error() string {
@@ -58,7 +54,6 @@ func newAPIError(resp *http.Response, body []byte) error {
 		} `json:"details"`
 	}
 	if json.Unmarshal(body, &parsed) == nil {
-		apiErr.centralBody = parsed.Message != ""
 		apiErr.Code = parsed.Code
 		apiErr.Message = parsed.Message
 		for _, d := range parsed.Details {
@@ -102,15 +97,16 @@ const (
 	errOther errClass = iota
 	// errGone: Central says that the object does not exist.
 	errGone
-	// errForbidden: a 403, or a 404 with a JSON body. Central returns a 403
-	// for a deleted object, for an ID that never existed and for an object
-	// the key cannot access. Central never sent a JSON 404, but a gateway
-	// sends one for an unknown route. Neither proves that the object is gone.
+	// errForbidden: a 403. Central returns it for a deleted object, for an
+	// ID that never existed and for an object the key cannot access. Alone,
+	// it does not prove that the object is gone.
 	errForbidden
 )
 
-// classify sorts err. Only a 400 with an "unknown <object>" code is gone. A
-// 404 with plain text comes from a wrong path, so it is errOther.
+// classify sorts err. Only a 400 with an "unknown <object>" code is gone,
+// and only a real 403 is forbidden. A 404 of any kind is errOther: Central
+// never sent one for an object, and a wrong path or a gateway sends one for
+// an unknown route. So a 404 never takes part in a proof of a delete.
 // classify(nil) is errOther: the callers check for nil first.
 func classify(err error) errClass {
 	var apiErr *APIError
@@ -124,21 +120,8 @@ func classify(err error) errClass {
 		if unknownObjectCodes[apiErr.Code] {
 			return errGone
 		}
-	case http.StatusNotFound:
-		if apiErr.centralBody {
-			return errForbidden
-		}
 	}
 	return errOther
-}
-
-// statusOf returns the HTTP status of an API error, or 0 for another error.
-func statusOf(err error) int {
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.StatusCode
-	}
-	return 0
 }
 
 // check returns nil when the request succeeded (json200 != nil), otherwise

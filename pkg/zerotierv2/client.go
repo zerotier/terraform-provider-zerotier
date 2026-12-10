@@ -21,6 +21,10 @@ const (
 	firstBackoff = 500 * time.Millisecond
 	maxBackoff   = 8 * time.Second
 
+	// maxRetryAfter is the largest Retry-After in seconds that the provider
+	// reads. The retry budget is much shorter, so the value has no effect.
+	maxRetryAfter = 24 * 60 * 60
+
 	// createLimit is a second limit on a create request. A create makes
 	// one request, and the client timeout of 60 s (requestTimeout) ends it
 	// first.
@@ -130,9 +134,11 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			backoff = maxBackoff
 		}
 		if resp != nil && status == http.StatusTooManyRequests {
-			// A value of 0 or less, or a date, keeps the normal backoff.
+			// A value of 0 or less, or a date, keeps the normal backoff. The
+			// budget cuts a long wait, but a very large value overflows
+			// time.Duration first. So the bound comes before the multiplication.
 			if secs, perr := strconv.Atoi(resp.Header.Get("Retry-After")); perr == nil && secs > 0 {
-				wait = time.Duration(secs) * time.Second
+				wait = time.Duration(min(secs, maxRetryAfter)) * time.Second
 			}
 		}
 		if remaining := time.Until(deadline); wait > remaining {

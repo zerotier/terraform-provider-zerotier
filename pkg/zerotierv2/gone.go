@@ -17,9 +17,9 @@ import (
 //
 // Central V2 returns the same 403 for a deleted object, for an ID that never
 // existed and for an object the API key cannot access. So a 403 alone does
-// not prove a delete. A JSON 404 does not either: a gateway sends one for an
-// unknown route. On a 403 or a JSON 404, readGone asks Central if the key can
-// create children in the object's container (POST user/check-permissions).
+// not prove a delete. A 404 never takes part in a proof (see classify). On a
+// 403, readGone asks Central if the key can create children in the object's
+// container (POST user/check-permissions).
 // In the Central permission policy, a key that can create children can read
 // and delete every child. So if the answer is "allowed" and a second read is
 // again forbidden, the object does not exist. Delete uses the same check in
@@ -172,16 +172,16 @@ func asked(body []centralv2.CheckPermissionRequest, p centralv2.CheckPermissionR
 	return false
 }
 
-// notSureDetail explains why the provider keeps an object that returned 403
-// or 404. It also shows when no parent ID is known and when the check failed.
-const notSureDetail = `Central V2 returned 403 or 404 for this object, ` +
+// notSureDetail explains why the provider keeps an object that returned 403.
+// It also shows when no parent ID is known and when the check failed.
+const notSureDetail = `Central V2 returned 403 for this object, ` +
 	`and the provider could not confirm that the API key can create objects in its parent. ` +
 	`Either the object was deleted, or the key lost access to it. ` +
 	`If it was deleted, remove it from state with "terraform state rm <address>".`
 
 // foundAgainDetail explains why the provider keeps an object that a second
 // read found after the permission check said "allowed".
-const foundAgainDetail = `Central V2 returned 403 or 404 for this object, but a second read found it. ` +
+const foundAgainDetail = `Central V2 returned 403 for this object, but a second read found it. ` +
 	`The access of the API key changed during the check. The state did not change. Run the command again.`
 
 // readGone handles a Read error that can mean "the object is gone". It
@@ -203,9 +203,8 @@ func (r *baseResource) readGone(ctx context.Context, err error, kind, id string,
 			addNotSure(&resp.Diagnostics, kind, id, probeErr)
 			return true
 		}
-		reason := fmt.Sprintf("Central V2 returned %d when reading it, and the API key can create objects in its parent. "+
-			"So the object no longer exists.", statusOf(err))
-		removeConfirmed(ctx, kind, id, reason, get, resp)
+		removeConfirmed(ctx, kind, id, "Central V2 returned 403 when reading it, and the API key can create objects in its parent. "+
+			"So the object no longer exists.", get, resp)
 		return true
 	}
 	return false
@@ -253,25 +252,22 @@ func removeGone(ctx context.Context, kind, id, reason string, resp *resource.Rea
 	resp.State.RemoveResource(ctx)
 }
 
-// addNotSure reports a 403 or 404 that the permission check cannot explain.
+// addNotSure reports a 403 that the permission check cannot explain.
 // The state is not changed.
 func addNotSure(diags *diag.Diagnostics, kind, id string, probeErr error) {
 	addNotSureDetail(diags, kind, id, (&notSureError{probeErr: probeErr}).Error())
 }
 
-// addNotSureDetail reports a 403 or 404 that the provider cannot explain,
+// addNotSureDetail reports a 403 that the provider cannot explain,
 // with a detail for the check that ran. The state is not changed.
 func addNotSureDetail(diags *diag.Diagnostics, kind, id, detail string) {
 	diags.AddError(fmt.Sprintf("Unable to confirm that %s %s was deleted", kind, id), detail)
 }
 
-// cannotDeleteError: the DELETE returned status (403 or 404), but a GET
-// still found the object.
-func cannotDeleteError(status int) error {
-	return fmt.Errorf("the API key cannot delete this object (%d)", status)
-}
+// errCannotDelete: the DELETE returned 403, but a GET still found the object.
+var errCannotDelete = errors.New("the API key cannot delete this object (403)")
 
-// notSureError: the DELETE and the GET returned 403 or 404, and the
+// notSureError: the DELETE and the GET returned 403, and the
 // permission check did not say "allowed". probeErr is the error of the
 // check, if any.
 type notSureError struct {
@@ -304,7 +300,7 @@ func (r *baseResource) deleteGone(ctx context.Context, deleteErr error, get func
 
 	getErr := get(ctx)
 	if getErr == nil {
-		return cannotDeleteError(statusOf(deleteErr))
+		return errCannotDelete
 	}
 	switch classify(getErr) {
 	case errGone:
@@ -316,7 +312,7 @@ func (r *baseResource) deleteGone(ctx context.Context, deleteErr error, get func
 		}
 		err := confirmGone(ctx, get)
 		if errors.Is(err, errFoundAgain) {
-			return cannotDeleteError(statusOf(deleteErr))
+			return errCannotDelete
 		}
 		return err
 	}

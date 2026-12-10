@@ -125,7 +125,8 @@ func TestNormalizeURL(t *testing.T) {
 			t.Errorf("normalizeURL(%q) expected an error", in)
 		}
 	}
-	// A URL with user information is refused, and no error shows it.
+	// A URL with user information is refused, and no error shows it. With
+	// no scheme, Go reads "user" as the scheme and the rest as opaque data.
 	for _, in := range []string{
 		"https://user:secret@central.zerotier.com",
 		"https://secret@central.zerotier.com",
@@ -133,6 +134,8 @@ func TestNormalizeURL(t *testing.T) {
 		"https://user:secret@central.zerotier.com/api/v2",
 		"http://user:secret@[bad",
 		"https://user:secret@host:99999x",
+		"user:secret@central.zerotier.com",
+		"https://central.zerotier.com/?token=secret",
 	} {
 		_, err := normalizeURL(in)
 		if err == nil {
@@ -140,7 +143,12 @@ func TestNormalizeURL(t *testing.T) {
 			continue
 		}
 		if strings.Contains(err.Error(), "secret") {
-			t.Errorf("normalizeURL error shows the user information: %v", err)
+			t.Errorf("normalizeURL error shows a secret: %v", err)
+		}
+		for _, d := range configure(t, in, testAPIKey).Diagnostics {
+			if strings.Contains(d.Summary()+d.Detail(), "secret") {
+				t.Errorf("a diagnostic shows a secret: %s: %s", d.Summary(), d.Detail())
+			}
 		}
 	}
 }

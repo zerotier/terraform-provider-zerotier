@@ -36,10 +36,10 @@ func TestClassify(t *testing.T) {
 		{"403", http.StatusForbidden, `{"message":"403 Forbidden"}`, errForbidden},
 		{"400 unknown member", http.StatusBadRequest, `{"code":4101,"message":"unknown network member"}`, errGone},
 		{"400 other code", http.StatusBadRequest, `{"code":1000,"message":"invalid request"}`, errOther},
-		// Production never sent a JSON 404. A gateway sends one for an
-		// unknown route, so it needs the same proof as a 403.
-		{"404 Central JSON", http.StatusNotFound, `{"message":"not found"}`, errForbidden},
-		{"404 gateway JSON", http.StatusNotFound, `{"message":"no Route matched with those values"}`, errForbidden},
+		// A 404 of any kind is an ordinary error. Production never sent a
+		// JSON 404, and a gateway sends one for an unknown route.
+		{"404 Central JSON", http.StatusNotFound, `{"message":"not found"}`, errOther},
+		{"404 gateway JSON", http.StatusNotFound, `{"message":"no Route matched with those values"}`, errOther},
 		{"404 plain text", http.StatusNotFound, "404 page not found", errOther},
 		{"500", http.StatusInternalServerError, `{"message":"500 Internal error"}`, errOther},
 	}
@@ -127,18 +127,22 @@ func TestReadGone(t *testing.T) {
 			wantDetail: []string{"500"},
 		},
 		{
+			// Not handled: the caller reports the 404 and the state stays.
 			name: "JSON 404 and the key can create in the parent", key: roleAdmin, err: notFoundErr,
-			containers: []container{orgContainer(testOrgID)}, recheck: notFoundErr,
-			wantHandled: true, wantRemoved: true, wantProbe: true, wantRecheck: true,
-			wantDiag: diag.SeverityWarning, wantSummary: "Network group g1 no longer found",
-			wantDetail: []string{"returned 404"},
+			containers:  []container{orgContainer(testOrgID)},
+			wantHandled: false, wantRemoved: false, wantProbe: false,
 		},
 		{
 			name: "JSON 404 and the key cannot create in the parent", key: roleNone, err: notFoundErr,
 			containers:  []container{orgContainer(testOrgID)},
-			wantHandled: true, wantRemoved: false, wantProbe: true,
+			wantHandled: false, wantRemoved: false, wantProbe: false,
+		},
+		{
+			name: "403, the key can create, and the second read returns a JSON 404", key: roleAdmin, err: forbiddenErr,
+			containers: []container{orgContainer(testOrgID)}, recheck: notFoundErr,
+			wantHandled: true, wantRemoved: false, wantProbe: true, wantRecheck: true,
 			wantDiag: diag.SeverityError, wantSummary: "Unable to confirm that Network group g1 was deleted",
-			wantDetail: []string{notSureDetail},
+			wantDetail: []string{"404"},
 		},
 		{
 			name: "403 and the key cannot create in the parent", key: roleNone, err: forbiddenErr,
@@ -795,8 +799,8 @@ func TestEachReadKeepsStateOn403(t *testing.T) {
 }
 
 // fakeKeyCentral answers GET service-account with the given status and
-// body. It answers the n-th GET api-key/{id} with keyAnswers[n]: 200, 403 or
-// 500. With no answers left it repeats the last one, and with none it
+// body. It answers the n-th GET api-key/{id} with keyAnswers[n]: 200, 403,
+// 404 or 500. With no answers left it repeats the last one, and with none it
 // answers 403. It records the paths it gets.
 func fakeKeyCentral(t *testing.T, saStatus int, saBody string, keyAnswers ...int) (*httptest.Server, *[]string) {
 	t.Helper()
@@ -828,6 +832,8 @@ func fakeKeyCentral(t *testing.T, saStatus int, saBody string, keyAnswers ...int
 			_, _ = w.Write([]byte(`{"id":"k1","serviceAccountId":"x","description":"","creationTime":"2026-11-03T12:00:00Z","lastModified":"2026-11-03T12:00:00Z"}`))
 		case http.StatusInternalServerError:
 			_, _ = w.Write([]byte(`{"message":"500 Internal error"}`))
+		case http.StatusNotFound:
+			_, _ = w.Write([]byte(`{"message":"no Route matched with those values"}`))
 		default:
 			_, _ = w.Write([]byte(`{"message":"403 Forbidden"}`))
 		}
@@ -905,6 +911,21 @@ func TestAPIKeyReadForbiddenBranches(t *testing.T) {
 			wantDetail: []string{"500"}, wantSARead: true,
 		},
 		{
+			name: "service account is gone, but the second key read returns a JSON 404", saID: saID,
+			saStatus: http.StatusBadRequest, saBody: `{"code":5101,"message":"unknown service account"}`,
+			keyAnswers:   []int{http.StatusForbidden, http.StatusNotFound},
+			wantKeyReads: 2,
+			wantDiag:     diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
+			wantDetail: []string{"404"}, wantSARead: true,
+		},
+		{
+			name: "service account answers a JSON 404", saID: saID, saStatus: http.StatusNotFound,
+			saBody:       `{"message":"no Route matched with those values"}`,
+			wantKeyReads: 1,
+			wantDiag:     diag.SeverityError, wantSummary: "Unable to confirm that API key k1 was deleted",
+			wantDetail: []string{"could not read service account " + saID, "404"}, wantSARead: true,
+		},
+		{
 			name: "service account read fails", saID: saID, saStatus: http.StatusInternalServerError,
 			saBody:       `{"message":"500 Internal error"}`,
 			wantKeyReads: 1,
@@ -959,32 +980,142 @@ func TestAPIKeyReadForbiddenBranches(t *testing.T) {
 	}
 }
 
-// A gateway in front of Central can answer a JSON 404 for a live object.
-// The permission check gets the same 404, so the provider is not sure, and
-// the state stays.
-func TestGateway404KeepsState(t *testing.T) {
+// A gateway in front of Central can answer a JSON 404 for a live object,
+// while the permission check still says "allowed". A 404 is never proof of
+// a delete: Read reports the error, runs no check, and the state stays.
+func TestRoute404KeepsState(t *testing.T) {
 	f := newFakeCentral(t)
 	config := goneProvider(f, testAPIKey) + goneGroup + goneNetwork("prod") + goneMember + goneAccountAndKey
+	var before []string
+	var mark int
 
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV5ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{Config: config},
 			{
-				PreConfig:   func() { f.lock(func() { f.gateway404 = true }) },
+				PreConfig: func() {
+					before = f.objectIDs()
+					mark = f.mark()
+					f.lock(func() { f.route404 = true })
+				},
 				Config:      config,
-				ExpectError: unableToConfirm,
+				ExpectError: regexp.MustCompile(`(?s)Unable to read .*404`),
 			},
 			{
-				PreConfig: func() { f.lock(func() { f.gateway404 = false }) },
-				Config:    config,
+				PreConfig: func() {
+					f.lock(func() { f.route404 = false })
+					if n := f.countSince(mark, "POST "+checkPermissionsPath); n != 0 {
+						t.Errorf("sent %d permission checks after a 404, want 0", n)
+					}
+				},
+				Config: config,
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
 				},
-				Check: f.expectCounts(1, 1, 1, 1, 1),
+				Check: func(*terraform.State) error {
+					if after := f.objectIDs(); !slices.Equal(after, before) {
+						return fmt.Errorf("objects in the fake = %v, want the original %v", after, before)
+					}
+					return nil
+				},
 			},
 		},
 	})
+}
+
+// objectIDs returns the sorted IDs of all objects in the fake.
+func (f *fakeCentral) objectIDs() []string {
+	var ids []string
+	f.lock(func() {
+		for id := range f.groups {
+			ids = append(ids, "group "+id)
+		}
+		for id := range f.networks {
+			ids = append(ids, "network "+id)
+		}
+		for id, members := range f.members {
+			for dev := range members {
+				ids = append(ids, "member "+id+"/"+dev)
+			}
+		}
+		for id := range f.accounts {
+			ids = append(ids, "account "+id)
+		}
+		for id := range f.keys {
+			ids = append(ids, "key "+id)
+		}
+	})
+	slices.Sort(ids)
+	return ids
+}
+
+// Each Read must keep its state and report an error on a JSON 404, also
+// when the permission check would say "allowed".
+func TestEachReadKeepsStateOn404(t *testing.T) {
+	saID := "ci-bot@org-" + testOrgID + ".ztsa"
+	tests := []struct {
+		name  string
+		res   func(baseResource) fwresource.Resource
+		attrs map[string]string
+		want  string
+	}{
+		{
+			name:  "network group",
+			res:   func(b baseResource) fwresource.Resource { return &networkGroupResource{b} },
+			attrs: map[string]string{"id": "g1", "org_id": testOrgID, "name": "lab"},
+			want:  "Unable to read network group",
+		},
+		{
+			name:  "network",
+			res:   func(b baseResource) fwresource.Resource { return &networkResource{b} },
+			attrs: map[string]string{"id": "00000000000000aa", "network_group_id": "g1", "name": "prod"},
+			want:  "Unable to read network",
+		},
+		{
+			name:  "member",
+			res:   func(b baseResource) fwresource.Resource { return &memberResource{b} },
+			attrs: map[string]string{"id": "00000000000000aa/abcdef0123", "network_id": "00000000000000aa", "device_id": "abcdef0123"},
+			want:  "Unable to read member",
+		},
+		{
+			name:  "service account",
+			res:   func(b baseResource) fwresource.Resource { return &serviceAccountResource{b} },
+			attrs: map[string]string{"id": saID, "org_id": testOrgID, "slug": "ci-bot", "name": "CI bot"},
+			want:  "Unable to read service account",
+		},
+		{
+			name:  "API key",
+			res:   func(b baseResource) fwresource.Resource { return &apiKeyResource{b} },
+			attrs: map[string]string{"id": "k1", "service_account_id": saID, "expires": "2030-01-01T00:00:00Z"},
+			want:  "Unable to read API key",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeCentral(t)
+			f.lock(func() { f.route404 = true })
+			client, err := newClient(f.srv.URL, testAPIKey, "test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := tc.res(baseResource{client: client})
+
+			resp := readDirect(r, stateFor(t, r, tc.attrs))
+
+			if resp.State.Raw.IsNull() {
+				t.Error("Read removed the resource from state")
+			}
+			if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Severity() != diag.SeverityError ||
+				resp.Diagnostics[0].Summary() != tc.want || !strings.Contains(resp.Diagnostics[0].Detail(), "404") {
+				t.Errorf("diagnostics = %v, want one error %q with the 404", resp.Diagnostics, tc.want)
+			}
+			if n := f.countSince(0, "POST "+checkPermissionsPath); n != 0 {
+				t.Errorf("sent %d permission checks after a 404, want 0", n)
+			}
+		})
+	}
 }
 
 // grantDuringCheck makes the fake give key the admin role when a

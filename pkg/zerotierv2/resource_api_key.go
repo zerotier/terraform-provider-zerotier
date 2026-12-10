@@ -163,7 +163,7 @@ func (r *apiKeyResource) Read(ctx context.Context, req resource.ReadRequest, res
 	resp.Diagnostics.Append(resp.State.Set(ctx, apiKeyFromResponse(key, state))...)
 }
 
-// readForbidden handles a 403 or a JSON 404 for the key. The service account
+// readForbidden handles a 403 for the key. The service account
 // lists its keys, and a deleted key leaves the list. So a readable
 // service account answers the question without a permission check. Before
 // it removes the key, the provider reads the key again (see confirmGone).
@@ -189,27 +189,27 @@ func (r *apiKeyResource) readForbidden(ctx context.Context, api *centralv2.Clien
 			addNotSureDetail(&resp.Diagnostics, kind, keyID, apiKeyListedDetail)
 			return
 		}
-		removeConfirmed(ctx, kind, keyID, fmt.Sprintf("Central V2 returned %d when reading it, and service account %s does not list it.", statusOf(keyErr), saID), getKey, resp)
+		removeConfirmed(ctx, kind, keyID, fmt.Sprintf("Central V2 returned 403 when reading it, and service account %s does not list it.", saID), getKey, resp)
 	case classify(err) == errForbidden:
 		r.readGone(ctx, keyErr, kind, keyID, getKey, []container{accountsContainer(orgFromServiceAccountID(saID))}, resp)
 	case classify(err) == errGone:
 		// Deleting a service account deletes its keys.
-		removeConfirmed(ctx, kind, keyID, fmt.Sprintf("Central V2 returned %d when reading it, and its service account %s no longer exists.", statusOf(keyErr), saID), getKey, resp)
+		removeConfirmed(ctx, kind, keyID, fmt.Sprintf("Central V2 returned 403 when reading it, and its service account %s no longer exists.", saID), getKey, resp)
 	default:
 		addNotSureDetail(&resp.Diagnostics, kind, keyID, fmt.Sprintf(apiKeyAccountErrorDetail, saID, err))
 	}
 }
 
-// Details for an API key that returned 403 or 404 when no permission check
+// Details for an API key that returned 403 when no permission check
 // ran.
 const (
-	apiKeyNoAccountDetail = "Central V2 answered 403 or 404 for this API key, and the state has no service account ID to check against. " +
+	apiKeyNoAccountDetail = "Central V2 answered 403 for this API key, and the state has no service account ID to check against. " +
 		"Run `terraform apply -refresh-only` with a key that can read it, or remove it with `terraform state rm`."
-	apiKeyListedDetail = "Central V2 answered 403 or 404 for this API key, but its service account still lists the key. " +
+	apiKeyListedDetail = "Central V2 answered 403 for this API key, but its service account still lists the key. " +
 		"The key in the provider configuration cannot read it."
-	apiKeyAccountErrorDetail = "Central V2 answered 403 or 404 for this API key, and the provider could not read service account %s to check its key list: %s. " +
+	apiKeyAccountErrorDetail = "Central V2 answered 403 for this API key, and the provider could not read service account %s to check its key list: %s. " +
 		"If the key was deleted, remove it from state with `terraform state rm`."
-	apiKeyOtherAccountDetail = "Central V2 answered 403 or 404 for this API key. The read of service account %s returned another service account, " +
+	apiKeyOtherAccountDetail = "Central V2 answered 403 for this API key. The read of service account %s returned another service account, " +
 		"so its key list cannot show if the key was deleted. If the key was deleted, remove it from state with `terraform state rm`."
 )
 

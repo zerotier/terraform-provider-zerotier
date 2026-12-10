@@ -32,7 +32,7 @@ func setRetryBudget(t *testing.T, d time.Duration) {
 // The error window is long, so that the first GET surely gets a 500.
 func TestRetryAfterDelete500(t *testing.T) {
 	f := newFakeCentral(t)
-	f.errorWindow = 2 * time.Second
+	f.errorWindow = time.Second
 	var oldID string
 
 	config := providerConfig(f) + fmt.Sprintf(`
@@ -142,25 +142,36 @@ func TestRetryBudgetExhausted(t *testing.T) {
 	}
 }
 
+// A long Retry-After is cut to the budget. A value too large for a
+// time.Duration must not end the retry either.
 func TestRetryAfterIsCapped(t *testing.T) {
 	setRetryBudget(t, 300*time.Millisecond)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Retry-After", "3600")
-		w.WriteHeader(http.StatusTooManyRequests)
-	}))
-	defer srv.Close()
+	for _, header := range []string{"3600", "9300000000"} {
+		t.Run(header, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Retry-After", header)
+				w.WriteHeader(http.StatusTooManyRequests)
+			}))
+			defer srv.Close()
 
-	c, err := newClient(srv.URL, testAPIKey, "test", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	_, err = c.GetNetworkWithResponse(context.Background(), "abc")
-	if err == nil {
-		t.Fatal("expected an error")
-	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("took %s, expected less than 2s", d)
+			c, err := newClient(srv.URL, testAPIKey, "test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			_, err = c.GetNetworkWithResponse(context.Background(), "abc")
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if d := time.Since(start); d > 2*time.Second {
+				t.Fatalf("took %s, expected less than 2s", d)
+			}
+			if n := calls.Load(); n < 2 {
+				t.Fatalf("got %d calls, want a retry", n)
+			}
+		})
 	}
 }
 

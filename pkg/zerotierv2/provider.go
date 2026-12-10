@@ -163,14 +163,17 @@ func normalizeURL(raw string) (string, error) {
 		return "", fmt.Errorf("%s must not contain a user name or a password. The API key goes in %s.",
 			providerschema.CentralV2URL, providerschema.CentralV2APIKey)
 	}
+	// The errors below use fixed texts. The value can hold a secret in a
+	// place that the parser does not see as user information: with no
+	// scheme, Go reads "user:secret@host" as the scheme "user".
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", fmt.Errorf("%s must start with http:// or https://, got %q.", providerschema.CentralV2URL, raw)
+		return "", fmt.Errorf("%s must start with http:// or https://, for example %s.", providerschema.CentralV2URL, DefaultURL)
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("%s has no host, got %q.", providerschema.CentralV2URL, raw)
+		return "", fmt.Errorf("%s has no host. Use a URL such as %s.", providerschema.CentralV2URL, DefaultURL)
 	}
 	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("%s must be the host only, for example %s. Remove %q from %q.", providerschema.CentralV2URL, DefaultURL, u.RequestURI(), raw)
+		return "", fmt.Errorf("%s must be the host only, for example %s. Remove the path, the query and the fragment.", providerschema.CentralV2URL, DefaultURL)
 	}
 	return trimmed, nil
 }

@@ -278,7 +278,7 @@ func TestMemberStatusWaitStopsOnCancel(t *testing.T) {
 }
 
 // resetOutages clears the outage marks before and after a test. The marks
-// are global, and the fakes reuse network IDs.
+// are global, and the fakes reuse network IDs. newFakeCentral calls it.
 func resetOutages(t *testing.T) {
 	reset := func() {
 		outages.Lock()
@@ -317,11 +317,12 @@ resource "zerotier_v2_member" "m" {
 // In an outage, each member write would use the whole retry budget, one
 // after the other on one network. After one write runs out of retries, the
 // next writes on that network do not retry. So 6 members fail in about one
-// budget, not six, and each member reports its error.
+// budget, not six, and each member reports its error. The time limit is 4
+// budgets: it leaves room for a slow machine, and code without the mark
+// takes 6 budgets. The count of retried writes is the exact proof.
 func TestMemberOutageFailsFast(t *testing.T) {
 	const budget = time.Second
 	setRetryBudget(t, budget)
-	resetOutages(t)
 	f := newFakeCentral(t)
 	network := providerConfig(f) + goneGroup + goneNetwork("prod")
 	var start time.Time
@@ -357,7 +358,7 @@ func TestMemberOutageFailsFast(t *testing.T) {
 	})
 
 	t.Logf("6 member writes in an outage: %s", elapsed)
-	if elapsed > 3*budget+budget/2 {
+	if elapsed > 4*budget {
 		t.Errorf("6 member writes took %s, want about one budget (%s)", elapsed, budget)
 	}
 	retried := 0
@@ -375,7 +376,6 @@ func TestMemberOutageFailsFast(t *testing.T) {
 // that passes clears the outage mark.
 func TestMemberOutageWindowEnds(t *testing.T) {
 	setRetryBudget(t, 300*time.Millisecond)
-	resetOutages(t)
 	f := newFakeCentral(t)
 	network := providerConfig(f) + goneGroup + goneNetwork("prod")
 

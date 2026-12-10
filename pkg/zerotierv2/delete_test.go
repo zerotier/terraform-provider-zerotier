@@ -175,9 +175,10 @@ func deleteDirect(r fwresource.Resource, st tfsdk.State) *fwresource.DeleteRespo
 }
 
 // Each Delete must fail when a read-only key gets 403 and the object is
-// still there. A destroy stops at the first failure, so each sub-test covers
-// the wiring of one resource on its own.
-func TestEachDeleteFailsWithReadOnlyKey(t *testing.T) {
+// still there, and when the DELETE gets a JSON 404. A destroy stops at the
+// first failure, so each sub-test covers the wiring of one resource on its
+// own.
+func TestEachDeleteFailsWithoutProof(t *testing.T) {
 	saPath := "/api/v2/org/" + testOrgID + "/service-account"
 	saID := "ci-bot@org-" + testOrgID + ".ztsa"
 	newGroup := func(t *testing.T, f *fakeCentral) string {
@@ -248,46 +249,67 @@ func TestEachDeleteFailsWithReadOnlyKey(t *testing.T) {
 		},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newFakeCentral(t)
-			f.addKey("ro", roleReadOnly)
-			attrs, summary, object, del := tc.setup(t, f)
-			var before [5]int
-			f.lock(func() { before = f.objectCounts() })
-			client, err := newClient(f.srv.URL, "ro", "test", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r := tc.res(baseResource{client: client})
-			mark := f.mark()
+	// The second case: an admin key, and a gateway that answers each object
+	// route with a JSON 404. The permission check would say "allowed", but a
+	// 404 is never proof, so no check runs.
+	cases := []struct {
+		name     string
+		key      string
+		route404 bool
+		detail   string
+	}{
+		{name: "read-only key", key: "ro", detail: "cannot delete"},
+		{name: "JSON 404", key: testAPIKey, route404: true, detail: "404"},
+	}
 
-			resp := deleteDirect(r, stateFor(t, r, attrs))
-
-			if len(resp.Diagnostics) != 1 {
-				t.Fatalf("got %d diagnostics, want 1: %v", len(resp.Diagnostics), resp.Diagnostics)
-			}
-			d := resp.Diagnostics[0]
-			if d.Severity() != diag.SeverityError || d.Summary() != summary {
-				t.Errorf("diagnostic = %v %q, want an error %q", d.Severity(), d.Summary(), summary)
-			}
-			for _, w := range []string{"cannot delete", object} {
-				if !strings.Contains(d.Detail(), w) {
-					t.Errorf("detail %q does not contain %q", d.Detail(), w)
+	for _, c := range cases {
+		for _, tc := range tests {
+			t.Run(c.name+"/"+tc.name, func(t *testing.T) {
+				f := newFakeCentral(t)
+				f.addKey("ro", roleReadOnly)
+				attrs, summary, object, del := tc.setup(t, f)
+				var before [5]int
+				f.lock(func() {
+					before = f.objectCounts()
+					f.route404 = c.route404
+				})
+				client, err := newClient(f.srv.URL, c.key, "test", nil)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			var after [5]int
-			f.lock(func() { after = f.objectCounts() })
-			if after != before {
-				t.Errorf("objects in the fake = %v after Delete, want %v", after, before)
-			}
-			if n := f.countSince(mark, del); n != 1 {
-				t.Errorf("sent %q %d times, want 1", del, n)
-			}
-			if n := f.countSince(mark, "POST "+checkPermissionsPath); n != 0 {
-				t.Errorf("sent %d permission checks, want 0: the GET found the object", n)
-			}
-		})
+				r := tc.res(baseResource{client: client})
+				mark := f.mark()
+
+				resp := deleteDirect(r, stateFor(t, r, attrs))
+
+				if len(resp.Diagnostics) != 1 {
+					t.Fatalf("got %d diagnostics, want 1: %v", len(resp.Diagnostics), resp.Diagnostics)
+				}
+				d := resp.Diagnostics[0]
+				if d.Severity() != diag.SeverityError || d.Summary() != summary {
+					t.Errorf("diagnostic = %v %q, want an error %q", d.Severity(), d.Summary(), summary)
+				}
+				for _, w := range []string{c.detail, object} {
+					if !strings.Contains(d.Detail(), w) {
+						t.Errorf("detail %q does not contain %q", d.Detail(), w)
+					}
+				}
+				if resp.State.Raw.IsNull() {
+					t.Error("Delete removed the resource from state")
+				}
+				var after [5]int
+				f.lock(func() { after = f.objectCounts() })
+				if after != before {
+					t.Errorf("objects in the fake = %v after Delete, want %v", after, before)
+				}
+				if n := f.countSince(mark, del); n != 1 {
+					t.Errorf("sent %q %d times, want 1", del, n)
+				}
+				if n := f.countSince(mark, "POST "+checkPermissionsPath); n != 0 {
+					t.Errorf("sent %d permission checks, want 0", n)
+				}
+			})
+		}
 	}
 }
 
@@ -358,17 +380,15 @@ func TestDeleteGone(t *testing.T) {
 			name: "403 and the get fails", key: roleAdmin, deleteErr: forbiddenErr, gets: []error{serverErr},
 			want: "500", wantSure: true,
 		},
+		// A 404 of any kind is an ordinary error, never a step of a proof.
+		{name: "JSON 404 on the delete", key: roleAdmin, deleteErr: notFoundErr, want: "404", wantSure: true},
 		{
-			name: "JSON 404 and the object is still there", key: roleAdmin, deleteErr: notFoundErr, gets: []error{found},
-			want: "the API key cannot delete this object (404)", wantSure: true,
+			name: "403 and the get returns a JSON 404", key: roleAdmin, deleteErr: forbiddenErr,
+			gets: []error{notFoundErr}, want: "404", wantSure: true,
 		},
 		{
-			name: "JSON 404 twice and the key can create in the parent", key: roleAdmin, deleteErr: notFoundErr,
-			gets: []error{notFoundErr, notFoundErr}, wantProbe: true,
-		},
-		{
-			name: "JSON 404 twice and the key cannot create in the parent", key: roleNone, deleteErr: notFoundErr,
-			gets: []error{notFoundErr}, wantProbe: true, want: notSureDetail,
+			name: "403 twice, the key can create, and the second get returns a JSON 404", key: roleAdmin, deleteErr: forbiddenErr,
+			gets: []error{forbiddenErr, notFoundErr}, wantProbe: true, want: "404", wantSure: true,
 		},
 	}
 
@@ -421,9 +441,9 @@ func TestDeleteGone(t *testing.T) {
 }
 
 // A gateway in front of Central can answer a JSON 404 to a DELETE of a live
-// object. The provider cannot prove that the objects are gone, so the
-// destroy fails and they stay in Central and in the state.
-func TestGateway404DestroyFails(t *testing.T) {
+// object, while the permission check says "allowed". A 404 is never proof,
+// so the destroy fails and the objects stay in Central and in the state.
+func TestRoute404DestroyFails(t *testing.T) {
 	f := newFakeCentral(t)
 	objects := goneGroup + goneNetwork("prod") + goneMember + goneAccountAndKey
 
@@ -433,14 +453,14 @@ func TestGateway404DestroyFails(t *testing.T) {
 		Steps: []resource.TestStep{
 			{Config: goneProvider(f, testAPIKey) + objects},
 			{
-				PreConfig:   func() { f.lock(func() { f.gateway404 = true }) },
+				PreConfig:   func() { f.lock(func() { f.route404 = true }) },
 				Config:      goneProvider(f, testAPIKey) + objects,
 				Destroy:     true,
-				ExpectError: unableToConfirm,
+				ExpectError: regexp.MustCompile(`(?s)Unable to delete .*404`),
 			},
 			{
 				PreConfig: func() {
-					f.lock(func() { f.gateway404 = false })
+					f.lock(func() { f.route404 = false })
 					if err := f.expectCounts(1, 1, 1, 1, 1)(nil); err != nil {
 						t.Errorf("after the failed destroy: %v", err)
 					}
