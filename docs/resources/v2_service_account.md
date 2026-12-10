@@ -32,7 +32,7 @@ resource "zerotier_v2_service_account" "ci" {
 
 ### Optional
 
-- `description` (String) Description (up to 255 characters).
+- `description` (String) Description (up to 1024 characters).
 
 ### Read-Only
 

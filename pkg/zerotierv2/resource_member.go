@@ -94,13 +94,15 @@ func (r *memberResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Name of the member.",
+				Description: "Name of the member (up to 127 characters).",
+				Validators:  []validator.String{stringvalidator.LengthAtMost(127)},
 			},
 			"description": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Description of the member.",
+				Description: "Description of the member (up to 1024 characters).",
+				Validators:  []validator.String{stringvalidator.LengthAtMost(1024)},
 			},
 			"status": schema.StringAttribute{
 				Optional:    true,
@@ -250,8 +252,13 @@ func (r *memberResource) ImportState(ctx context.Context, req resource.ImportSta
 	if !ok {
 		networkID, deviceID, ok = strings.Cut(req.ID, "-")
 	}
-	if !ok || !networkIDPattern.MatchString(networkID) || !deviceIDPattern.MatchString(deviceID) {
-		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("expected <network_id>/<device_id>, got %q", req.ID))
+	if !ok {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("%q is not a valid member ID. The ID must have the form <network_id>/<device_id>.", req.ID))
+		return
+	}
+	if !validateImportID("network", networkID, networkIDPattern, &resp.Diagnostics) ||
+		!validateImportID("device", deviceID, deviceIDPattern, &resp.Diagnostics) {
 		return
 	}
 

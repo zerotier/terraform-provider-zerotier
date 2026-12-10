@@ -25,12 +25,12 @@ resource "zerotier_v2_network_group" "lab" {
 
 ### Required
 
-- `name` (String) Name of the network group.
+- `name` (String) Name of the network group (3 to 255 characters).
 - `org_id` (String) ID of the organization the network group belongs to.
 
 ### Optional
 
-- `description` (String) Description of the network group.
+- `description` (String) Description of the network group (up to 1024 characters).
 
 ### Read-Only
 

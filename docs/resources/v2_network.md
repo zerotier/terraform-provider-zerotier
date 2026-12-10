@@ -39,17 +39,17 @@ resource "zerotier_v2_network" "lab" {
 
 ### Optional
 
-- `description` (String) Description of the network.
+- `description` (String) Description of the network (up to 1024 characters).
 - `dns_domain` (String) DNS search domain pushed to members. Required when `dns_servers` is set.
 - `dns_servers` (List of String) DNS server addresses pushed to members (up to 10).
 - `enable_broadcast` (Boolean) Allow Ethernet broadcast (ff:ff:ff:ff:ff:ff).
 - `mtu` (Number) MTU of the virtual network adapter on members.
 - `multicast_limit` (Number) Maximum recipients of a multicast or broadcast packet. Must be 0 when `enable_broadcast` is false.
 - `private` (Boolean) Whether members must be authorized to join. If false, any device can join.
-- `routes` (List of Object) Additional routes (`{ target, via }`) pushed to members. (see [below for nested schema](#nestedatt--routes))
-- `v4_assignment_pools` (List of Object) IPv4 ranges (`{ start, end }`) addresses are auto-assigned from. Must fall inside `v4_subnet`. Central picks one when unset. (see [below for nested schema](#nestedatt--v4_assignment_pools))
+- `routes` (List of Object) Additional routes (`{ target, via }`) pushed to members. Central requires `via` in each route. (see [below for nested schema](#nestedatt--routes))
+- `v4_assignment_pools` (List of Object) IPv4 ranges (`{ start, end }`) addresses are auto-assigned from. Must fall inside `v4_subnet`. Required when `v4_subnet` is set. Central picks one when unset. (see [below for nested schema](#nestedatt--v4_assignment_pools))
 - `v4_auto_assign` (Boolean) Auto-assign IPv4 addresses from `v4_assignment_pools`.
-- `v4_subnet` (String) IPv4 subnet (CIDR) of the network. Central picks a random one when unset; set `v4_assignment_pools` with it.
+- `v4_subnet` (String) IPv4 subnet (CIDR) of the network. Central picks a random one when unset. Set `v4_assignment_pools` with it.
 - `v6_assign_6plane` (Boolean) Assign each member a 6PLANE /80.
 - `v6_assign_rfc4193` (Boolean) Assign each member an RFC 4193 /128.
 - `v6_assignment_pools` (List of Object) IPv6 ranges (`{ start, end }`) addresses are auto-assigned from. Must fall inside `v6_subnet`. (see [below for nested schema](#nestedatt--v6_assignment_pools))

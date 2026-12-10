@@ -14,6 +14,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 )
 
+// seededKeyID has the form of a real API key ID.
+const seededKeyID = "existingKey01234567890"
+
 func keyConfig(f *fakeCentral, sa, expires string) string {
 	return providerConfig(f) + fmt.Sprintf(`
 resource "zerotier_v2_api_key" "k" {
@@ -26,7 +29,7 @@ resource "zerotier_v2_api_key" "k" {
 func seedKey(f *fakeCentral, sa, expires string) {
 	f.lock(func() {
 		f.accounts[sa] = &fakeAccount{ID: sa, Name: "CI bot", OrgID: testOrgID, APIKeys: []any{}, CreationTime: fakeTime, LastModified: fakeTime}
-		f.keys["existingkey"] = &fakeKey{ID: "existingkey", ServiceAccountID: sa, Expires: expires, CreationTime: fakeTime, LastModified: fakeTime}
+		f.keys[seededKeyID] = &fakeKey{ID: seededKeyID, ServiceAccountID: sa, Expires: expires, CreationTime: fakeTime, LastModified: fakeTime}
 	})
 }
 
@@ -42,7 +45,7 @@ func TestImportedKeyOffsetSpellingNoReplace(t *testing.T) {
 				Config:             cfg,
 				ResourceName:       "zerotier_v2_api_key.k",
 				ImportState:        true,
-				ImportStateId:      "existingkey",
+				ImportStateId:      seededKeyID,
 				ImportStatePersist: true,
 			},
 			{
@@ -66,7 +69,7 @@ func TestExpiresDifferentInstantReplaces(t *testing.T) {
 				Config:             keyConfig(f, sa, "2027-01-01T00:00:00Z"),
 				ResourceName:       "zerotier_v2_api_key.k",
 				ImportState:        true,
-				ImportStateId:      "existingkey",
+				ImportStateId:      seededKeyID,
 				ImportStatePersist: true,
 			},
 			{

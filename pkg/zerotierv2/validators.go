@@ -3,11 +3,14 @@ package zerotierv2
 import (
 	"context"
 	"fmt"
+	"net/netip"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 )
@@ -110,4 +113,63 @@ func (slugValidator) ValidateString(_ context.Context, req validator.StringReque
 	if strings.Contains(s, "@") {
 		fail(`slug must not contain "@"`)
 	}
+}
+
+// cidrValidator checks that a string is a CIDR block, IPv4 or IPv6.
+type cidrValidator struct{}
+
+func (cidrValidator) Description(context.Context) string {
+	return "The value is a CIDR block, for example 10.0.0.0/24."
+}
+
+func (v cidrValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (cidrValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if !known(req.ConfigValue) {
+		return
+	}
+	if _, err := netip.ParsePrefix(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid CIDR block",
+			fmt.Sprintf("%q is not a CIDR block, for example 10.0.0.0/24.", req.ConfigValue.ValueString()))
+	}
+}
+
+// ipValidator checks that a string is an IP address, IPv4 or IPv6.
+type ipValidator struct{}
+
+func (ipValidator) Description(context.Context) string {
+	return "The value is an IP address."
+}
+
+func (v ipValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (ipValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if !known(req.ConfigValue) {
+		return
+	}
+	if _, err := netip.ParseAddr(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid IP address",
+			fmt.Sprintf("%q is not an IP address.", req.ConfigValue.ValueString()))
+	}
+}
+
+var (
+	// groupIDPattern also fits API key IDs.
+	groupIDPattern   = regexp.MustCompile(`^[A-Za-z0-9]{22}$`)
+	accountIDPattern = regexp.MustCompile(`^[^/\s@]{2,32}@org-[A-Za-z0-9]{22}\.ztsa$`)
+)
+
+// validateImportID adds an error and returns false when id does not match
+// pattern. It runs before any request, so a bad ID never reaches the API.
+func validateImportID(kind, id string, pattern *regexp.Regexp, diags *diag.Diagnostics) bool {
+	if pattern.MatchString(id) {
+		return true
+	}
+	diags.AddError("Invalid import ID",
+		fmt.Sprintf("%q is not a valid %s ID. The ID must match %s.", id, kind, pattern))
+	return false
 }

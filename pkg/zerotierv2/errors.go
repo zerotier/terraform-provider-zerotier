@@ -125,7 +125,8 @@ func check[T any](err error, json200 *T, resp *http.Response, body []byte) (*T, 
 	}
 	if json200 == nil {
 		if resp != nil && resp.StatusCode == http.StatusOK {
-			return nil, fmt.Errorf("Central V2 API returned an unexpected response body: %s", strings.TrimSpace(string(body)))
+			// The body can hold a secret, such as a new API key. Do not print it.
+			return nil, errors.New("Central V2 API returned an unexpected response body")
 		}
 		return nil, newAPIError(resp, body)
 	}

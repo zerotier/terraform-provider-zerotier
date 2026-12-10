@@ -3,6 +3,7 @@ package zerotierv2
 import (
 	"context"
 	"fmt"
+	"net/netip"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -21,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/zerotier/terraform-provider-zerotier/pkg/centralv2"
 )
 
@@ -120,7 +122,7 @@ func (r *networkResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Description of the network.",
+				Description: "Description of the network (up to 1024 characters).",
 				Validators:  []validator.String{stringvalidator.LengthAtMost(1024)},
 			},
 			"kind": schema.StringAttribute{
@@ -162,8 +164,9 @@ func (r *networkResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"v4_subnet": schema.StringAttribute{
 				Optional:      true,
 				Computed:      true,
-				Description:   "IPv4 subnet (CIDR) of the network. Central picks a random one when unset; set `v4_assignment_pools` with it.",
+				Description:   "IPv4 subnet (CIDR) of the network. Central picks a random one when unset. Set `v4_assignment_pools` with it.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{cidrValidator{}},
 			},
 			"v6_subnet": schema.StringAttribute{
 				Optional:    true,
@@ -175,7 +178,7 @@ func (r *networkResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				ElementType:   ipRangeType,
 				Optional:      true,
 				Computed:      true,
-				Description:   "IPv4 ranges (`{ start, end }`) addresses are auto-assigned from. Must fall inside `v4_subnet`. Central picks one when unset.",
+				Description:   "IPv4 ranges (`{ start, end }`) addresses are auto-assigned from. Must fall inside `v4_subnet`. Required when `v4_subnet` is set. Central picks one when unset.",
 				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"v6_assignment_pools": schema.ListAttribute{
@@ -190,7 +193,7 @@ func (r *networkResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Optional:    true,
 				Computed:    true,
 				Default:     listdefault.StaticValue(types.ListValueMust(routeType, nil)),
-				Description: "Additional routes (`{ target, via }`) pushed to members.",
+				Description: "Additional routes (`{ target, via }`) pushed to members. Central requires `via` in each route.",
 			},
 			"dns_domain": schema.StringAttribute{
 				Optional:    true,
@@ -204,7 +207,7 @@ func (r *networkResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Computed:    true,
 				Default:     listdefault.StaticValue(types.ListValueMust(types.StringType, nil)),
 				Description: "DNS server addresses pushed to members (up to 10).",
-				Validators:  []validator.List{listvalidator.SizeAtMost(10)},
+				Validators:  []validator.List{listvalidator.SizeAtMost(10), listvalidator.ValueStringsAre(ipValidator{})},
 			},
 			"v4_auto_assign": schema.BoolAttribute{
 				Optional:    true,
@@ -241,13 +244,129 @@ func (r *networkResource) ValidateConfig(ctx context.Context, req resource.Valid
 		return
 	}
 
-	if cfg.EnableBroadcast.IsUnknown() || cfg.MulticastLimit.IsUnknown() {
-		return
-	}
-	if !cfg.EnableBroadcast.IsNull() && !cfg.EnableBroadcast.ValueBool() &&
+	if !cfg.EnableBroadcast.IsUnknown() && !cfg.MulticastLimit.IsUnknown() &&
+		!cfg.EnableBroadcast.IsNull() && !cfg.EnableBroadcast.ValueBool() &&
 		(cfg.MulticastLimit.IsNull() || cfg.MulticastLimit.ValueInt64() != 0) {
 		resp.Diagnostics.AddAttributeError(path.Root("multicast_limit"), "multicast_limit must be 0",
 			"Central V2 requires multicast_limit = 0 when enable_broadcast is false.")
+	}
+
+	validatePools(ctx, cfg, &resp.Diagnostics)
+	validateDNS(cfg, &resp.Diagnostics)
+	validateRoutes(ctx, cfg, &resp.Diagnostics)
+}
+
+// validatePools checks the IPv4 pools against the subnet. Central refuses a
+// pool outside the subnet only at apply time, after the network exists.
+func validatePools(ctx context.Context, cfg networkModel, diags *diag.Diagnostics) {
+	if cfg.V4Subnet.IsUnknown() || cfg.V4AssignmentPools.IsUnknown() {
+		return
+	}
+	poolsPath := path.Root("v4_assignment_pools")
+	if !cfg.V4Subnet.IsNull() && cfg.V4AssignmentPools.IsNull() {
+		diags.AddAttributeError(poolsPath, "v4_assignment_pools is required",
+			"v4_assignment_pools is required when v4_subnet is set.")
+		return
+	}
+	var subnet netip.Prefix
+	haveSubnet := false
+	if !cfg.V4Subnet.IsNull() {
+		p, err := netip.ParsePrefix(cfg.V4Subnet.ValueString())
+		if err != nil {
+			return // cidrValidator reports this.
+		}
+		if !p.Addr().Is4() {
+			diags.AddAttributeError(path.Root("v4_subnet"), "Invalid IPv4 subnet",
+				fmt.Sprintf("v4_subnet %q is not an IPv4 CIDR block.", cfg.V4Subnet.ValueString()))
+			return
+		}
+		subnet, haveSubnet = p.Masked(), true
+	}
+	if cfg.V4AssignmentPools.IsNull() {
+		return
+	}
+	var pools []types.Object
+	diags.Append(cfg.V4AssignmentPools.ElementsAs(ctx, &pools, false)...)
+	for i, obj := range pools {
+		if obj.IsUnknown() || obj.IsNull() {
+			continue
+		}
+		var pool ipRangeModel
+		diags.Append(obj.As(ctx, &pool, basetypes.ObjectAsOptions{})...)
+		elem := poolsPath.AtListIndex(i)
+		start, startOK := poolAddr(pool.Start, elem.AtName("start"), diags)
+		end, endOK := poolAddr(pool.End, elem.AtName("end"), diags)
+		if haveSubnet {
+			if startOK && !subnet.Contains(start) {
+				diags.AddAttributeError(elem.AtName("start"), "Pool outside the subnet",
+					fmt.Sprintf("Pool start %s is not inside v4_subnet %s.", start, subnet))
+			}
+			if endOK && !subnet.Contains(end) {
+				diags.AddAttributeError(elem.AtName("end"), "Pool outside the subnet",
+					fmt.Sprintf("Pool end %s is not inside v4_subnet %s.", end, subnet))
+			}
+		}
+		if startOK && endOK && start.Compare(end) > 0 {
+			diags.AddAttributeError(elem, "Pool start is after its end",
+				fmt.Sprintf("Pool start %s is after pool end %s.", start, end))
+		}
+	}
+}
+
+// poolAddr parses one end of a pool. It adds an error and returns false when
+// the value is not an IPv4 address. It skips null and unknown values.
+func poolAddr(v types.String, p path.Path, diags *diag.Diagnostics) (netip.Addr, bool) {
+	if !known(v) {
+		return netip.Addr{}, false
+	}
+	a, err := netip.ParseAddr(v.ValueString())
+	if err != nil || !a.Is4() {
+		diags.AddAttributeError(p, "Invalid IPv4 address",
+			fmt.Sprintf("%q is not an IPv4 address.", v.ValueString()))
+		return netip.Addr{}, false
+	}
+	return a, true
+}
+
+func validateDNS(cfg networkModel, diags *diag.Diagnostics) {
+	if cfg.DNSServers.IsUnknown() || cfg.DNSDomain.IsUnknown() || cfg.DNSServers.IsNull() {
+		return
+	}
+	if len(cfg.DNSServers.Elements()) > 0 && cfg.DNSDomain.ValueString() == "" {
+		diags.AddAttributeError(path.Root("dns_domain"), "dns_domain is required",
+			"dns_domain is required when dns_servers is set.")
+	}
+}
+
+func validateRoutes(ctx context.Context, cfg networkModel, diags *diag.Diagnostics) {
+	if !known(cfg.Routes) {
+		return
+	}
+	var routes []types.Object
+	diags.Append(cfg.Routes.ElementsAs(ctx, &routes, false)...)
+	for i, obj := range routes {
+		if obj.IsUnknown() || obj.IsNull() {
+			continue
+		}
+		var route routeModel
+		diags.Append(obj.As(ctx, &route, basetypes.ObjectAsOptions{})...)
+		elem := path.Root("routes").AtListIndex(i)
+		if known(route.Target) {
+			if _, err := netip.ParsePrefix(route.Target.ValueString()); err != nil {
+				diags.AddAttributeError(elem.AtName("target"), "Invalid CIDR block",
+					fmt.Sprintf("Route target %q is not a CIDR block.", route.Target.ValueString()))
+			}
+		}
+		if route.Via.IsUnknown() {
+			continue
+		}
+		if route.Via.IsNull() || route.Via.ValueString() == "" {
+			diags.AddAttributeError(elem.AtName("via"), "Route via is required",
+				"Central V2 requires via in each route.")
+		} else if _, err := netip.ParseAddr(route.Via.ValueString()); err != nil {
+			diags.AddAttributeError(elem.AtName("via"), "Invalid IP address",
+				fmt.Sprintf("Route via %q is not an IP address.", route.Via.ValueString()))
+		}
 	}
 }
 
@@ -389,6 +508,9 @@ func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest
 // ImportState sets only the ID. The Read after the import saves the
 // ancestors.
 func (r *networkResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !validateImportID("network", req.ID, networkIDPattern, &resp.Diagnostics) {
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }
 

@@ -58,14 +58,15 @@ func (r *networkGroupResource) Schema(_ context.Context, _ resource.SchemaReques
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
-				Description: "Name of the network group.",
-				Validators:  []validator.String{stringvalidator.LengthAtLeast(1)},
+				Description: "Name of the network group (3 to 255 characters).",
+				Validators:  []validator.String{stringvalidator.LengthBetween(3, 255)},
 			},
 			"description": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Description of the network group.",
+				Description: "Description of the network group (up to 1024 characters).",
+				Validators:  []validator.String{stringvalidator.LengthAtMost(1024)},
 			},
 		},
 	}
@@ -168,6 +169,9 @@ func (r *networkGroupResource) Delete(ctx context.Context, req resource.DeleteRe
 }
 
 func (r *networkGroupResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !validateImportID("network group", req.ID, groupIDPattern, &resp.Diagnostics) {
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }
 

@@ -34,10 +34,10 @@ resource "zerotier_v2_member" "server" {
 ### Optional
 
 - `active_bridge` (Boolean) Allow the member to bridge other traffic onto the network.
-- `description` (String) Description of the member.
+- `description` (String) Description of the member (up to 1024 characters).
 - `ipv4_assignments` (List of String) IPv4 addresses assigned to the member. Left unset, Central auto-assigns from the network's pools. Set `no_auto_assign_ips` when assigning an empty list.
 - `ipv6_assignments` (List of String) IPv6 addresses assigned to the member. Left unset, Central auto-assigns from the network's pools.
-- `name` (String) Name of the member.
+- `name` (String) Name of the member (up to 127 characters).
 - `no_auto_assign_ips` (Boolean) Exempt the member from automatic IP assignment.
 - `status` (String) One of `authorized`, `not_authorized` or `rejected`. Defaults to `authorized`.
 

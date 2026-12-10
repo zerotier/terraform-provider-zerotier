@@ -74,8 +74,8 @@ func (r *serviceAccountResource) Schema(_ context.Context, _ resource.SchemaRequ
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Description (up to 255 characters).",
-				Validators:  []validator.String{stringvalidator.LengthAtMost(255)},
+				Description: "Description (up to 1024 characters).",
+				Validators:  []validator.String{stringvalidator.LengthAtMost(1024)},
 			},
 			"creation_time": schema.StringAttribute{
 				Computed:      true,
@@ -187,6 +187,9 @@ func (r *serviceAccountResource) Delete(ctx context.Context, req resource.Delete
 }
 
 func (r *serviceAccountResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !validateImportID("service account", req.ID, accountIDPattern, &resp.Diagnostics) {
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }
 
