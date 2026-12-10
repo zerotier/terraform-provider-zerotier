@@ -28,7 +28,7 @@ resource "zerotier_v2_service_account" "ci" {
 
 - `name` (String) Display name (3 to 100 characters).
 - `org_id` (String) ID of the organization the service account belongs to.
-- `slug` (String) Short identifier that forms the first part of the ID (2 to 32 characters, no `@`).
+- `slug` (String) Short identifier that forms the first part of the ID (2 to 32 characters, lower case, no `@`, `/` or white space).
 
 ### Optional
 

@@ -68,8 +68,8 @@ func (r *memberResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"Authorized members count toward the organization's device limit. " +
 			"If setting the status fails during create, the member can exist in Central without being in state; " +
 			"the next apply adopts it. " +
-			"Two Terraform runs at the same time against one network can still hit the Central race that loses a status change; " +
-			"the status check after each change reports it.",
+			"The lock is in one provider process only. " +
+			"Two Terraform runs at the same time on one network can still lose a status change, and the status check then reports it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:      true,

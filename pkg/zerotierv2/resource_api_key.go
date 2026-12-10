@@ -68,9 +68,9 @@ func (r *apiKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"expires": schema.StringAttribute{
 				Required:      true,
-				Description:   "When the key expires (RFC 3339, in the future). Changing it creates a new key.",
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:    []validator.String{rfc3339Validator{}},
+				Description:   "When the key expires (RFC 3339, in the future, up to 6 fractional digits). A new instant creates a new key.",
+				PlanModifiers: []planmodifier.String{sameInstant{}, stringplanmodifier.RequiresReplace()},
+				Validators:    []validator.String{rfc3339Validator{}, maxFractionDigits{6}},
 			},
 			"key": schema.StringAttribute{
 				Computed:      true,
@@ -271,7 +271,7 @@ func expiresValue(configured types.String, actual time.Time) types.String {
 			return configured
 		}
 	}
-	return types.StringValue(actual.UTC().Format(time.RFC3339))
+	return types.StringValue(actual.UTC().Format(time.RFC3339Nano))
 }
 
 type rfc3339Validator struct{}

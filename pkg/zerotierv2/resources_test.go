@@ -319,7 +319,7 @@ resource "zerotier_v2_service_account" "ci" {
 resource "zerotier_v2_api_key" "ci" {
   service_account_id = zerotier_v2_service_account.ci.id
   description        = %q
-  expires            = "2030-01-01T00:00:00+01:00"
+  expires            = "2030-01-01T00:00:00Z"
 }
 `, testOrgID, saDescription, keyDescription)
 	}
@@ -333,8 +333,7 @@ resource "zerotier_v2_api_key" "ci" {
 					resource.TestCheckResourceAttr("zerotier_v2_service_account.ci", "id", "ci-bot@org-"+testOrgID+".ztsa"),
 					resource.TestCheckResourceAttr("zerotier_v2_service_account.ci", "slug", "ci-bot"),
 					resource.TestMatchResourceAttr("zerotier_v2_api_key.ci", "key", regexp.MustCompile(`^secret-`)),
-					// The configured offset is kept although Central returns UTC.
-					resource.TestCheckResourceAttr("zerotier_v2_api_key.ci", "expires", "2030-01-01T00:00:00+01:00"),
+					resource.TestCheckResourceAttr("zerotier_v2_api_key.ci", "expires", "2030-01-01T00:00:00Z"),
 				),
 			},
 			{
@@ -357,7 +356,7 @@ resource "zerotier_v2_api_key" "ci" {
 				ResourceName:            "zerotier_v2_api_key.ci",
 				ImportState:             true,
 				ImportStateVerify:       true,
-				ImportStateVerifyIgnore: []string{"key", "expires"},
+				ImportStateVerifyIgnore: []string{"key"},
 			},
 		},
 	})

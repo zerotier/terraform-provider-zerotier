@@ -31,7 +31,7 @@ output "ci_api_key" {
 
 ### Required
 
-- `expires` (String) When the key expires (RFC 3339, in the future). Changing it creates a new key.
+- `expires` (String) When the key expires (RFC 3339, in the future, up to 6 fractional digits). A new instant creates a new key.
 - `service_account_id` (String) ID of the service account the key authenticates as.
 
 ### Optional

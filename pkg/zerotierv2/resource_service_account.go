@@ -2,7 +2,6 @@ package zerotierv2
 
 import (
 	"context"
-	"regexp"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -21,10 +20,6 @@ var (
 	_ resource.ResourceWithConfigure   = &serviceAccountResource{}
 	_ resource.ResourceWithImportState = &serviceAccountResource{}
 )
-
-// Central V2 builds service account IDs as <slug>@org-<org id>.ztsa
-// (internal/validation/sa_id_format.go in central-v2).
-var serviceAccountSlugPattern = regexp.MustCompile(`^[^@]{2,32}$`)
 
 type serviceAccountResource struct {
 	baseResource
@@ -64,11 +59,9 @@ func (r *serviceAccountResource) Schema(_ context.Context, _ resource.SchemaRequ
 			},
 			"slug": schema.StringAttribute{
 				Required:      true,
-				Description:   "Short identifier that forms the first part of the ID (2 to 32 characters, no `@`).",
+				Description:   "Short identifier that forms the first part of the ID (2 to 32 characters, lower case, no `@`, `/` or white space).",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators: []validator.String{
-					stringvalidator.RegexMatches(serviceAccountSlugPattern, "must be 2 to 32 characters and must not contain @"),
-				},
+				Validators:    []validator.String{slugValidator{}},
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
