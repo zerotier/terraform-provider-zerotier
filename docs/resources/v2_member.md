@@ -3,12 +3,12 @@
 page_title: "zerotier_v2_member Resource - terraform-provider-zerotier"
 subcategory: ""
 description: |-
-  A device's membership of a Central V2 network. The member can be created before the device joins; with status = "authorized" (the default) the device is allowed on as soon as it joins. Authorized members count toward the organization's device limit. If setting the status fails during create, the member can exist in Central without being in state; the next apply adopts it. The lock is in one provider process only. Two Terraform runs at the same time on one network can still lose a status change, and the status check then reports it.
+  A device's membership of a Central V2 network. The member can be created before the device joins; with status = "authorized" (the default) the device is allowed on as soon as it joins. Authorized members count toward the organization's device limit. If setting the status fails during create, the member can exist in Central without being in state; the next apply adopts it. The provider changes the members of one network one at a time. The lock is in one provider process only. Two Terraform runs at the same time on one network can still lose a status change, and the status check then reports it.
 ---
 
 # zerotier_v2_member (Resource)
 
-A device's membership of a Central V2 network. The member can be created before the device joins; with `status = "authorized"` (the default) the device is allowed on as soon as it joins. Authorized members count toward the organization's device limit. If setting the status fails during create, the member can exist in Central without being in state; the next apply adopts it. The lock is in one provider process only. Two Terraform runs at the same time on one network can still lose a status change, and the status check then reports it.
+A device's membership of a Central V2 network. The member can be created before the device joins; with `status = "authorized"` (the default) the device is allowed on as soon as it joins. Authorized members count toward the organization's device limit. If setting the status fails during create, the member can exist in Central without being in state; the next apply adopts it. The provider changes the members of one network one at a time. The lock is in one provider process only. Two Terraform runs at the same time on one network can still lose a status change, and the status check then reports it.
 
 ## Example Usage
 

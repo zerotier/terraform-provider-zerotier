@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestNewAPIError(t *testing.T) {
@@ -62,5 +63,23 @@ func TestNewAPIError(t *testing.T) {
 				t.Errorf("classify = %v, want %v", got, tc.wantClass)
 			}
 		})
+	}
+}
+
+// A plain-text error body, for example an HTML page from a proxy, is cut to
+// 200 characters in the error.
+func TestLongPlainBodyIsCut(t *testing.T) {
+	body := strings.Repeat("é", 1000)
+	err := newAPIError(&http.Response{StatusCode: http.StatusBadGateway}, []byte(body))
+	msg := err.(*APIError).Message
+	if n := utf8.RuneCountInString(msg); n > 203 {
+		t.Errorf("the message has %d characters, want at most 200 and an ellipsis", n)
+	}
+	if !utf8.ValidString(msg) || !strings.HasSuffix(msg, "...") {
+		t.Errorf("message %q is not a clean cut", msg)
+	}
+	short := newAPIError(&http.Response{StatusCode: http.StatusBadGateway}, []byte("upstream unavailable"))
+	if got := short.(*APIError).Message; got != "upstream unavailable" {
+		t.Errorf("short message = %q, want it unchanged", got)
 	}
 }

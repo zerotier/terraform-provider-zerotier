@@ -14,6 +14,6 @@ const (
 const (
 	CentralURLDescription      = "ZeroTier Central V1 API endpoint. Unlikely you'll need to alter this unless you're testing ZeroTier central itself. Can also be set with ZEROTIER_CENTRAL_URL."
 	CentralTokenDescription    = "ZeroTier Central V1 API Token; you can generate a new one at https://my.zerotier.com/account. Required for the V1 resources (zerotier_network, zerotier_member, zerotier_token). Can also be set with ZEROTIER_CENTRAL_TOKEN."
-	CentralV2URLDescription    = "ZeroTier Central V2 API endpoint. Defaults to https://central.zerotier.com. Can also be set with ZEROTIER_CENTRAL_V2_URL."
+	CentralV2URLDescription    = "ZeroTier Central V2 API endpoint, host only, no path. Defaults to https://central.zerotier.com. Can also be set with ZEROTIER_CENTRAL_V2_URL."
 	CentralV2APIKeyDescription = "ZeroTier Central V2 service account API key. Required for the zerotier_v2_* resources. Can also be set with ZEROTIER_CENTRAL_V2_API_KEY."
 )

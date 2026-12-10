@@ -146,12 +146,22 @@ func (p *zerotierProvider) Configure(ctx context.Context, req provider.Configure
 }
 
 // normalizeURL removes one trailing "/" and checks the URL. The URL must be
-// the host only, because the client adds the /api/v2 prefix itself.
+// the host only, because the client adds the /api/v2 prefix itself. A URL
+// with user information is refused, and no error shows that information.
 func normalizeURL(raw string) (string, error) {
 	trimmed := strings.TrimSuffix(raw, "/")
 	u, err := url.Parse(trimmed)
 	if err != nil {
+		// The parse error holds the whole URL. Show only its reason.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return "", fmt.Errorf("%s is not a valid URL: %w", providerschema.CentralV2URL, err)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%s must not contain a user name or a password. The API key goes in %s.",
+			providerschema.CentralV2URL, providerschema.CentralV2APIKey)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("%s must start with http:// or https://, got %q.", providerschema.CentralV2URL, raw)

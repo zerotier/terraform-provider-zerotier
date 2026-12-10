@@ -51,7 +51,7 @@ type fakeCentral struct {
 	// ago returns 500, if a GET read the object before the delete.
 	errorWindow time.Duration
 	// statusRace: a status call that overlaps with another member write on
-	// the same network returns 200 with the old status (F8). It is on by
+	// the same network returns 200 with the old status. It is on by
 	// default, because production behaves like this.
 	statusRace bool
 	// holdWrite, if set, runs in place of the 5 ms pause of a member write

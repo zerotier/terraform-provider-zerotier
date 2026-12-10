@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 // APIError is a non-2xx response from Central V2.
@@ -16,7 +17,7 @@ type APIError struct {
 	Details    []string
 
 	// centralBody is true when the body was a Central JSON error with a
-	// message. A proxy or a wrong path sends plain text instead (F2).
+	// message. A wrong path gets plain text instead.
 	centralBody bool
 }
 
@@ -64,10 +65,22 @@ func newAPIError(resp *http.Response, body []byte) error {
 			apiErr.Details = append(apiErr.Details, strings.TrimSpace(d.Field+": "+d.Message))
 		}
 	} else {
-		apiErr.Message = strings.TrimSpace(string(body))
+		apiErr.Message = cut(strings.TrimSpace(string(body)), maxPlainBody)
 	}
 
 	return apiErr
+}
+
+// maxPlainBody is the most characters of a plain-text error body that an
+// error shows. A proxy can send a whole HTML page.
+const maxPlainBody = 200
+
+// cut returns s, or its first n characters and "..." when s is longer.
+func cut(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n]) + "..."
 }
 
 // Central V2's "unknown <object>" error codes, returned with a 400

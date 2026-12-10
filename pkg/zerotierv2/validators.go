@@ -163,13 +163,22 @@ var (
 	accountIDPattern = regexp.MustCompile(`^[^/\s@]{2,32}@org-[A-Za-z0-9]{22}\.ztsa$`)
 )
 
+// The forms of the IDs, in words, for the import errors.
+const (
+	groupIDForm   = "22 letters and digits"
+	accountIDForm = "<slug>@org-<org ID>.ztsa, with a slug of 2 to 32 characters and no \"/\", \"@\" or white space"
+	networkIDForm = "16 hex characters in lower case"
+	deviceIDForm  = "10 hex characters in lower case"
+)
+
 // validateImportID adds an error and returns false when id does not match
-// pattern. It runs before any request, so a bad ID never reaches the API.
-func validateImportID(kind, id string, pattern *regexp.Regexp, diags *diag.Diagnostics) bool {
+// pattern. form says the same as pattern, in words. It runs before any
+// request, so a bad ID never reaches the API.
+func validateImportID(kind, id string, pattern *regexp.Regexp, form string, diags *diag.Diagnostics) bool {
 	if pattern.MatchString(id) {
 		return true
 	}
 	diags.AddError("Invalid import ID",
-		fmt.Sprintf("%q is not a valid %s ID. The ID must match %s.", id, kind, pattern))
+		fmt.Sprintf("%q is not a valid %s ID. The ID must be %s.", id, kind, form))
 	return false
 }

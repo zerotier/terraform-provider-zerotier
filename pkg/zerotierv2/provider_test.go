@@ -4,20 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/provider"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/zerotier/terraform-provider-zerotier/pkg/providerschema"
 )
 
 func providerBlock(url, key string) string {
@@ -120,6 +124,114 @@ func TestNormalizeURL(t *testing.T) {
 		if _, err := normalizeURL(in); err == nil {
 			t.Errorf("normalizeURL(%q) expected an error", in)
 		}
+	}
+	// A URL with user information is refused, and no error shows it.
+	for _, in := range []string{
+		"https://user:secret@central.zerotier.com",
+		"https://secret@central.zerotier.com",
+		"ftp://user:secret@central.zerotier.com",
+		"https://user:secret@central.zerotier.com/api/v2",
+		"http://user:secret@[bad",
+		"https://user:secret@host:99999x",
+	} {
+		_, err := normalizeURL(in)
+		if err == nil {
+			t.Errorf("normalizeURL(%q) expected an error", in)
+			continue
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("normalizeURL error shows the user information: %v", err)
+		}
+	}
+}
+
+// A 200 with a body that is not JSON does not come from Central.
+func TestNotJSONFailsStartup(t *testing.T) {
+	f := newFakeCentral(t)
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>login</html>"))
+	}))
+	t.Cleanup(page.Close)
+	startupCase(t, f, providerBlock(page.URL, testAPIKey), "Not a Central V2 API")
+}
+
+// Plain HTTP to a host that is not the local machine gives a warning. The
+// test sends every connection to the fake, so a real host name can be used.
+func TestPlainHTTPWarning(t *testing.T) {
+	f := newFakeCentral(t)
+	addr := f.srv.Listener.Addr().String()
+	old := http.DefaultTransport
+	http.DefaultTransport = &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}}
+	t.Cleanup(func() { http.DefaultTransport = old })
+
+	for _, tc := range []struct {
+		url  string
+		warn bool
+	}{
+		{"http://central.example.com", true},
+		{"http://localhost", false},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			resp := configure(t, tc.url, testAPIKey)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected error: %v", resp.Diagnostics)
+			}
+			warned := false
+			for _, d := range resp.Diagnostics.Warnings() {
+				if d.Summary() == "Central V2 URL is not HTTPS" && strings.Contains(d.Detail(), "clear text") {
+					warned = true
+				}
+			}
+			if warned != tc.warn {
+				t.Errorf("warning = %v, want %v: %v", warned, tc.warn, resp.Diagnostics)
+			}
+			if resp.ResourceData.(*providerData).client == nil {
+				t.Error("no client after a passing startup check")
+			}
+		})
+	}
+}
+
+// configure runs the V2 provider's Configure with a URL and a key.
+func configure(t *testing.T, url, key string) *provider.ConfigureResponse {
+	t.Helper()
+	p := &zerotierProvider{version: "test"}
+	ctx := context.Background()
+	var sch provider.SchemaResponse
+	p.Schema(ctx, provider.SchemaRequest{}, &sch)
+	typ := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	vals := map[string]tftypes.Value{}
+	for name, at := range typ.AttributeTypes {
+		vals[name] = tftypes.NewValue(at, nil)
+	}
+	vals["zerotier_central_v2_url"] = tftypes.NewValue(tftypes.String, url)
+	vals["zerotier_central_v2_api_key"] = tftypes.NewValue(tftypes.String, key)
+	var resp provider.ConfigureResponse
+	p.Configure(ctx, provider.ConfigureRequest{
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, vals)},
+	}, &resp)
+	return &resp
+}
+
+// The descriptions that the docs show.
+func TestDescriptions(t *testing.T) {
+	ctx := context.Background()
+	var member, network fwresource.SchemaResponse
+	(&memberResource{}).Schema(ctx, fwresource.SchemaRequest{}, &member)
+	(&networkResource{}).Schema(ctx, fwresource.SchemaRequest{}, &network)
+
+	want := "The provider changes the members of one network one at a time. The lock is in one provider process only."
+	if !strings.Contains(member.Schema.Description, want) {
+		t.Errorf("member description %q does not introduce the lock", member.Schema.Description)
+	}
+	if d := network.Schema.Attributes["v4_assignment_pools"].GetDescription(); !strings.Contains(d, "`[]`") {
+		t.Errorf("v4_assignment_pools description %q does not say that an empty list is valid", d)
+	}
+	if d := providerschema.CentralV2URLDescription; !strings.Contains(d, "host only") {
+		t.Errorf("URL description %q does not say \"host only\"", d)
 	}
 }
 

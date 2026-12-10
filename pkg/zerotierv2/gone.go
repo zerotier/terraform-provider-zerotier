@@ -16,13 +16,14 @@ import (
 // Gone detection.
 //
 // Central V2 returns the same 403 for a deleted object, for an ID that never
-// existed and for an object the API key cannot access (F1). So a 403 alone
-// does not prove a delete. A JSON 404 does not either: a gateway sends one
-// for an unknown route. On a 403 or a JSON 404, readGone asks Central if the
-// key can create children in the object's container (F14). A key that can
-// create children can read and delete every child (F16). So if the answer is
-// "allowed" and a second read is again forbidden, the object does not exist.
-// Delete uses the same check in deleteGone, after a GET of the object.
+// existed and for an object the API key cannot access. So a 403 alone does
+// not prove a delete. A JSON 404 does not either: a gateway sends one for an
+// unknown route. On a 403 or a JSON 404, readGone asks Central if the key can
+// create children in the object's container (POST user/check-permissions).
+// In the Central permission policy, a key that can create children can read
+// and delete every child. So if the answer is "allowed" and a second read is
+// again forbidden, the object does not exist. Delete uses the same check in
+// deleteGone, after a GET of the object.
 
 // ancestorsKey is the private state key for the ancestors of an object.
 const ancestorsKey = "ancestors"
@@ -288,10 +289,11 @@ func (e *notSureError) Error() string {
 // DELETE call. get reads the object again. It returns nil when the object
 // is gone; otherwise the error to show.
 //
-// A read-only key gets 403 on DELETE while the object exists (F17). So a 403
-// is not "gone" until a GET also fails. The GET is a normal request, with
-// the retry for the 500 window after a delete (F6). After the permission
-// check says "allowed", confirmGone reads the object one more time.
+// A read-only key gets 403 on DELETE while the object exists. So a 403 is
+// not "gone" until a GET also fails. The GET is a normal request. Its retry
+// covers the 500 that Central can send for some seconds after a delete.
+// After the permission check says "allowed", confirmGone reads the object
+// one more time.
 func (r *baseResource) deleteGone(ctx context.Context, deleteErr error, get func(context.Context) error, cs []container) error {
 	switch classify(deleteErr) {
 	case errGone:

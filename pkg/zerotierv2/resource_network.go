@@ -178,7 +178,7 @@ func (r *networkResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				ElementType:   ipRangeType,
 				Optional:      true,
 				Computed:      true,
-				Description:   "IPv4 ranges (`{ start, end }`) addresses are auto-assigned from. Must fall inside `v4_subnet`. Required when `v4_subnet` is set. Central picks one when unset.",
+				Description:   "IPv4 ranges (`{ start, end }`) addresses are auto-assigned from. Must fall inside `v4_subnet`. Required when `v4_subnet` is set; set `[]` for a network with no pool. Central picks one when unset.",
 				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"v6_assignment_pools": schema.ListAttribute{
@@ -513,7 +513,7 @@ func getNetwork(api *centralv2.ClientWithResponses, id string) func(context.Cont
 // ImportState sets only the ID. The Read after the import saves the
 // ancestors.
 func (r *networkResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	if !validateImportID("network", req.ID, networkIDPattern, &resp.Diagnostics) {
+	if !validateImportID("network", req.ID, networkIDPattern, networkIDForm, &resp.Diagnostics) {
 		return
 	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)

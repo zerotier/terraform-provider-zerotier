@@ -362,6 +362,58 @@ resource "zerotier_v2_api_key" "ci" {
 	})
 }
 
+// Central stores expires in UTC. A create with an offset keeps the
+// configured spelling, and the next plan is empty.
+func TestAPIKeyOffsetExpires(t *testing.T) {
+	f := newFakeCentral(t)
+	const expires = "2027-01-01T01:00:00+01:00"
+	config := providerConfig(f) + fmt.Sprintf(`
+resource "zerotier_v2_service_account" "ci" {
+  org_id = %q
+  slug   = "ci-bot"
+  name   = "CI bot"
+}
+
+resource "zerotier_v2_api_key" "ci" {
+  service_account_id = zerotier_v2_service_account.ci.id
+  expires            = %q
+}
+`, testOrgID, expires)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV5ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zerotier_v2_api_key.ci", "expires", expires),
+					func(*terraform.State) error {
+						var stored string
+						f.lock(func() {
+							for _, k := range f.keys {
+								stored = k.Expires
+							}
+						})
+						if stored != "2027-01-01T00:00:00Z" {
+							return fmt.Errorf("the fake stored %q, want the UTC time 2027-01-01T00:00:00Z", stored)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+		},
+	})
+}
+
 // The V1 token is optional now, so a V2-only configuration can still use
 // zerotier_identity, and V1 resources report the missing token.
 func TestV1WithoutToken(t *testing.T) {

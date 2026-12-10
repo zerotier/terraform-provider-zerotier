@@ -17,10 +17,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
-// Role names. The server policy (recon/central-v2-src/policy.fga) uses
-// Network, ReadOnly and ReadOnly. The published spec uses NetworkGroupEditor,
-// NetworkViewer and Viewer for the same three roles. The staging server
-// accepted the policy names (see staging/iam-run2.log), so the constants use them.
+// Role names. The Central permission policy uses Network, ReadOnly and
+// ReadOnly. The published spec uses NetworkGroupEditor, NetworkViewer and
+// Viewer for the same three roles. A staging server accepted the policy
+// names, so the constants use them.
 const (
 	roleOnGroup   = "Network"  // on network group 1, for account A (spec: NetworkGroupEditor)
 	roleOnNetwork = "ReadOnly" // on network 1, for account B (spec: NetworkViewer)
@@ -179,10 +179,9 @@ func useKey(t *testing.T, key string) func() {
 	return func() { t.Setenv("ZEROTIER_CENTRAL_V2_API_KEY", key) }
 }
 
-// Records the staging measurement of the permission rules (design section 9)
-// for three kinds of key: a role on one network group, a read-only role on one
-// network, and a read-only role on the org. Run it only against a
-// non-production Central.
+// Checks the permission rules for three kinds of key: a role on one network
+// group, a read-only role on one network, and a read-only role on the org.
+// Run it only against a non-production Central.
 func TestAccScopedAndReadOnlyKeys(t *testing.T) {
 	if os.Getenv("TF_ACC") != "1" {
 		t.Skip("set TF_ACC=1 to run acceptance tests against Central V2")

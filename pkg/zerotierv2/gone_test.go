@@ -386,7 +386,7 @@ func TestNetworkDeletedIsRecreated(t *testing.T) {
 	})
 }
 
-// A group delete also deletes its networks (F4). The network and the member
+// A group delete also deletes its networks. The network and the member
 // learn this through the org check, because their group is gone too.
 func TestGroupDeletedCascades(t *testing.T) {
 	f := newFakeCentral(t)
@@ -414,7 +414,7 @@ func TestGroupDeletedCascades(t *testing.T) {
 	})
 }
 
-// After an API key delete, the service account no longer lists the key (F5).
+// After an API key delete, the service account no longer lists the key.
 func TestAPIKeyDeletedIsRecreated(t *testing.T) {
 	f := newFakeCentral(t)
 	config := goneProvider(f, testAPIKey) + goneAccountAndKey
@@ -512,7 +512,7 @@ func takeNetwork(t *testing.T, f *fakeCentral) (restore func()) {
 }
 
 // A read-only key can read but cannot create. It always gets "not sure"
-// for a 403 (design 6.1), and the state stays.
+// for a 403, and the state stays.
 func TestReadOnlyKeyIsNotSure(t *testing.T) {
 	f := newFakeCentral(t)
 	f.addKey("ro", roleReadOnly)

@@ -182,7 +182,7 @@ func (r *serviceAccountResource) Delete(ctx context.Context, req resource.Delete
 }
 
 func (r *serviceAccountResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	if !validateImportID("service account", req.ID, accountIDPattern, &resp.Diagnostics) {
+	if !validateImportID("service account", req.ID, accountIDPattern, accountIDForm, &resp.Diagnostics) {
 		return
 	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)

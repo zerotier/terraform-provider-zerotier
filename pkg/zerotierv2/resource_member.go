@@ -70,6 +70,7 @@ func (r *memberResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"Authorized members count toward the organization's device limit. " +
 			"If setting the status fails during create, the member can exist in Central without being in state; " +
 			"the next apply adopts it. " +
+			"The provider changes the members of one network one at a time. " +
 			"The lock is in one provider process only. " +
 			"Two Terraform runs at the same time on one network can still lose a status change, and the status check then reports it.",
 		Attributes: map[string]schema.Attribute{
@@ -265,8 +266,8 @@ func (r *memberResource) ImportState(ctx context.Context, req resource.ImportSta
 			fmt.Sprintf("%q is not a valid member ID. The ID must have the form <network_id>/<device_id>.", req.ID))
 		return
 	}
-	if !validateImportID("network", networkID, networkIDPattern, &resp.Diagnostics) ||
-		!validateImportID("device", deviceID, deviceIDPattern, &resp.Diagnostics) {
+	if !validateImportID("network", networkID, networkIDPattern, networkIDForm, &resp.Diagnostics) ||
+		!validateImportID("device", deviceID, deviceIDPattern, deviceIDForm, &resp.Diagnostics) {
 		return
 	}
 
@@ -329,7 +330,7 @@ const statusAttempts = 3
 var statusBackoff = [statusAttempts - 1]time.Duration{250 * time.Millisecond, 500 * time.Millisecond}
 
 // setMemberStatus calls the status endpoint, then GETs the member to check
-// the result. Central can answer 200 and keep the old status (F8), so it
+// the result. Central can answer 200 and keep the old status, so it
 // repeats the call up to statusAttempts times while the GET shows another
 // status. A status call or a GET that fails stops it at once.
 func setMemberStatus(ctx context.Context, api *centralv2.ClientWithResponses, networkID, deviceID string, want centralv2.NetworkMemberStatus) (*centralv2.NetworkMember, error) {

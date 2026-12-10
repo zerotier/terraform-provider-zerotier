@@ -246,6 +246,10 @@ func TestImportIDValidation(t *testing.T) {
 			if got := resp.Diagnostics[0].Summary(); got != "Invalid import ID" {
 				t.Errorf("summary = %q", got)
 			}
+			// The detail describes the form in words, not as a regular expression.
+			if d := resp.Diagnostics[0].Detail(); strings.ContainsAny(d, "^$[]{}\\") {
+				t.Errorf("detail %q shows a regular expression", d)
+			}
 			if !resp.State.Raw.IsNull() {
 				t.Error("ImportState wrote state for a bad ID")
 			}

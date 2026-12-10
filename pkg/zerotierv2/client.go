@@ -20,7 +20,11 @@ const requestTimeout = 60 * time.Second
 const (
 	firstBackoff = 500 * time.Millisecond
 	maxBackoff   = 8 * time.Second
-	createLimit  = 2 * time.Minute
+
+	// createLimit is a second limit on a create request. A create makes
+	// one request, and the client timeout of 60 s (requestTimeout) ends it
+	// first.
+	createLimit = 2 * time.Minute
 )
 
 // retryBudget is the total time that one request may wait between attempts.
@@ -53,8 +57,9 @@ func noRetry(ctx context.Context) context.Context {
 }
 
 // createContext returns a context for a create request. The request is not
-// retried, it does not end when the parent ends, and it has its own limit.
-// A create that Central completed is then not lost to a cancel.
+// retried, and it does not end when the parent ends. The client timeout of
+// 60 s still ends it. A create that Central completed is then not lost to a
+// cancel.
 func createContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createLimit)
 	return noRetry(ctx), cancel

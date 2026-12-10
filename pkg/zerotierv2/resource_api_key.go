@@ -164,7 +164,7 @@ func (r *apiKeyResource) Read(ctx context.Context, req resource.ReadRequest, res
 }
 
 // readForbidden handles a 403 or a JSON 404 for the key. The service account
-// lists its keys, and a deleted key leaves the list (F5). So a readable
+// lists its keys, and a deleted key leaves the list. So a readable
 // service account answers the question without a permission check. Before
 // it removes the key, the provider reads the key again (see confirmGone).
 func (r *apiKeyResource) readForbidden(ctx context.Context, api *centralv2.ClientWithResponses, keyErr error, state apiKeyModel, resp *resource.ReadResponse) {
@@ -261,7 +261,7 @@ func getAPIKey(api *centralv2.ClientWithResponses, id string) func(context.Conte
 }
 
 func (r *apiKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	if !validateImportID("API key", req.ID, groupIDPattern, &resp.Diagnostics) {
+	if !validateImportID("API key", req.ID, groupIDPattern, groupIDForm, &resp.Diagnostics) {
 		return
 	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)

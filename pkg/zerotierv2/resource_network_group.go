@@ -164,7 +164,7 @@ func (r *networkGroupResource) Delete(ctx context.Context, req resource.DeleteRe
 }
 
 func (r *networkGroupResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	if !validateImportID("network group", req.ID, groupIDPattern, &resp.Diagnostics) {
+	if !validateImportID("network group", req.ID, groupIDPattern, groupIDForm, &resp.Diagnostics) {
 		return
 	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)

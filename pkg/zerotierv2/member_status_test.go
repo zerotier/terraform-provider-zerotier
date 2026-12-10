@@ -66,7 +66,7 @@ func (f *fakeCentral) expectMemberStatuses(shift int) resource.TestCheckFunc {
 }
 
 // Terraform writes members in parallel. On one network, Central loses some
-// status changes when the writes overlap (F8). The fake does the same, so
+// status changes when the writes overlap. The fake does the same, so
 // the provider must write one member at a time on each network and check
 // the result.
 func TestMemberStatusParallel(t *testing.T) {

@@ -47,7 +47,7 @@ resource "zerotier_v2_network" "lab" {
 - `multicast_limit` (Number) Maximum recipients of a multicast or broadcast packet. Must be 0 when `enable_broadcast` is false.
 - `private` (Boolean) Whether members must be authorized to join. If false, any device can join.
 - `routes` (List of Object) Additional routes (`{ target, via }`) pushed to members. Central requires `via` in each route. (see [below for nested schema](#nestedatt--routes))
-- `v4_assignment_pools` (List of Object) IPv4 ranges (`{ start, end }`) addresses are auto-assigned from. Must fall inside `v4_subnet`. Required when `v4_subnet` is set. Central picks one when unset. (see [below for nested schema](#nestedatt--v4_assignment_pools))
+- `v4_assignment_pools` (List of Object) IPv4 ranges (`{ start, end }`) addresses are auto-assigned from. Must fall inside `v4_subnet`. Required when `v4_subnet` is set; set `[]` for a network with no pool. Central picks one when unset. (see [below for nested schema](#nestedatt--v4_assignment_pools))
 - `v4_auto_assign` (Boolean) Auto-assign IPv4 addresses from `v4_assignment_pools`.
 - `v4_subnet` (String) IPv4 subnet (CIDR) of the network. Central picks a random one when unset. Set `v4_assignment_pools` with it.
 - `v6_assign_6plane` (Boolean) Assign each member a 6PLANE /80.
