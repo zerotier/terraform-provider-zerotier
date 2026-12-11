@@ -1,5 +1,21 @@
 # terraform-provider-zerotier CHANGELOG
 
+## Unreleased
+- Adding Central V2 resources: zerotier_v2_network_group, zerotier_v2_network, zerotier_v2_member, zerotier_v2_service_account, zerotier_v2_api_key
+- Adding provider settings zerotier_central_v2_url and zerotier_central_v2_api_key (ZEROTIER_CENTRAL_V2_URL, ZEROTIER_CENTRAL_V2_API_KEY)
+- zerotier_central_token is now optional; only the Central V1 resources need it
+- The Central V2 resources use the Terraform plugin framework, served alongside the existing resources with terraform-plugin-mux (still plugin protocol 5)
+- When a V2 API key is set, the provider checks the Central V2 URL and the key at startup
+- The provider removes a V2 resource from state only with proof of its deletion
+- Without proof, a V2 read that gets a 403 stops with "Unable to confirm that ... was deleted"
+- A V2 destroy fails when the API key cannot delete the object
+- Each V2 request has a 60-second limit and up to 30 seconds of retries for 429, 500, 502, 503, 504 and connection errors, except creates
+- V2 member changes on one network run one at a time
+- The provider checks the result of each V2 member status change
+- A missing V1 token or V2 API key is an error at plan time
+- The provider validates V2 network settings, name and description lengths, slugs, expires values and import IDs before any request to Central
+- The provider logs each Central V2 request at debug level with its method, path, status, duration and attempt, without headers or bodies
+
 ## v1.6.0
 - Adding support for sso_exempt to zerotier_member
 
